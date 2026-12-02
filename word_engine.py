@@ -63,10 +63,11 @@ except Exception as _e:
     _IMPORT_ERRORS["engine_math"] = f"{type(_e).__name__}: {_e}"
 
 try:
-    from engine_circuit import CircuitEngine
+    from engine_circuit import CIRCUIT_FENCE_TAGS, CircuitEngine
     _HAS_CIRCUIT_ENGINE = True
 except Exception as _e:
     CircuitEngine = None  # type: ignore[assignment]
+    CIRCUIT_FENCE_TAGS = frozenset()
     _HAS_CIRCUIT_ENGINE = False
     _IMPORT_ERRORS["engine_circuit"] = f"{type(_e).__name__}: {_e}"
 
@@ -225,7 +226,7 @@ _FIG_REF_RE = re.compile(
 )
 
 _MATH_FENCE_TAGS = frozenset({"math", "latex", "equation", "tex"})
-_CIRCUIT_FENCE_TAGS = frozenset({
+_CIRCUIT_FENCE_TAGS = CIRCUIT_FENCE_TAGS or frozenset({
     "circuit", "circuitikz", "spice", "netlist", "cir", "schemdraw",
     "logic", "gates", "digital",
     "ladder", "industrial", "nema",
@@ -233,7 +234,7 @@ _CIRCUIT_FENCE_TAGS = frozenset({
     "wiring", "harness",
     "svg", "pid", "physical",
     "tikz-latex", "xelatex", "latex-tikz",
-    "composite",
+    "composite", "blockdiag", "blockdiagram", "block", "sequential", "control",
 })
 _PLOT_FENCE_TAGS = frozenset({
     "plot2d", "plot", "pgfplots", "axis",
@@ -1474,31 +1475,23 @@ class WordDocumentBuilder:
     def _is_circuit_block(block: ParsedBlock) -> bool:
         if block.tag in _CIRCUIT_FENCE_TAGS:
             return True
-        if block.kind == "tikz" or block.tag == "tikz":
-            if block.tag == "circuitikz":
-                return True
-            if "\\begin{axis}" in block.body or "\\addplot" in block.body:
-                return False
-            return bool(_CIRCUIT_BODY_RE.search(block.body) or _CIRCUIT_TO_COMP_RE.search(block.body))
+        if block.kind == "tikz" or block.tag in {"tikz", "tikzpicture"}:
+            return block.tag != "axis" and "\\begin{axis}" not in block.body and "\\addplot" not in block.body
         return False
 
     def _render_visual_block(self, block: ParsedBlock, warnings: list) -> Tuple[bytes, float]:
         is_circ = self._is_circuit_block(block)
-
-        if (not is_circ and block.kind == "tikz"
-                and "\\begin{axis}" not in block.body and "\\addplot" not in block.body):
-            if self.circuit_engine is not None and (shutil.which("xelatex") or shutil.which("pdflatex")):
-                is_circ = True
-                block = ParsedBlock(block.kind, "tikz-latex", block.body, block.info,
-                                    block.line_start, block.line_end, block.fig_id,
-                                    block.width_in, block.caption, block.defer)
+        tag = block.tag
+        if is_circ and tag in {"tikz", "tikzpicture"}:
+            has_circuit_symbols = _CIRCUIT_BODY_RE.search(block.body) or _CIRCUIT_TO_COMP_RE.search(block.body)
+            tag = "circuitikz" if has_circuit_symbols else "tikz-latex"
 
         if is_circ:
             if self.circuit_engine is None:
                 raise RuntimeError("موتور مدار (engine_circuit.py) در دسترس نیست.")
             if hasattr(self.circuit_engine, "render_result"):
                 res = self.circuit_engine.render_result(
-                    block.body, tag=block.tag, dpi=160, strict=True,
+                    block.body, tag=tag, dpi=160, strict=True,
                     allow_unsafe_python=self.allow_unsafe_python,
                 )
                 for w in (getattr(res, "warnings", None) or []):
@@ -2085,19 +2078,22 @@ def build_word_document(
 # ---------------------------------------------------------------------------
 
 def get_capabilities() -> dict:
+    circuit = bool(_HAS_CIRCUIT_ENGINE and CircuitEngine.has_rasterizer())
+    composite = circuit and CircuitEngine.has_composite_backend()
     return {
         "version": __version__,
         "import_errors": dict(_IMPORT_ERRORS),
         "renderers": {
             "math": {"supported": _HAS_MATH_ENGINE},
-            "circuit": {"supported": _HAS_CIRCUIT_ENGINE},
-            "spice": {"supported": _HAS_CIRCUIT_ENGINE},
-            "logic": {"supported": _HAS_CIRCUIT_ENGINE},
-            "ladder": {"supported": _HAS_CIRCUIT_ENGINE},
-            "phasor": {"supported": _HAS_CIRCUIT_ENGINE},
-            "wiring": {"supported": _HAS_CIRCUIT_ENGINE},
-            "svg": {"supported": _HAS_CIRCUIT_ENGINE},
-            "composite": {"supported": _HAS_CIRCUIT_ENGINE},
+            "circuit": {"supported": circuit},
+            "spice": {"supported": circuit},
+            "logic": {"supported": circuit},
+            "ladder": {"supported": circuit},
+            "phasor": {"supported": circuit},
+            "wiring": {"supported": circuit},
+            "svg": {"supported": circuit},
+            "blockdiag": {"supported": circuit},
+            "composite": {"supported": composite},
             "plot2d": {"supported": _HAS_PLOT_ENGINE},
             "plot-polar": {"supported": _HAS_PLOT_ENGINE},
             "plot-multi": {"supported": _HAS_PLOT_ENGINE},
@@ -2463,7 +2459,7 @@ def render_preview_html(content: str, font_fa: str = "B Nazanin") -> dict:
     parts: List[str] = []
 
     badge_colors = {
-        "circuit": "#0072b2", "circuitikz": "#0072b2", "spice": "#0f766e",
+        "circuit": "#0072b2", "circuitikz": "#0072b2", "spice": "#0f766e", "blockdiag": "#4f46e5",
         "logic": "#7c3aed", "ladder": "#b45309", "phasor": "#d55e00",
         "wiring": "#0891b2", "svg": "#009e73", "tikz-latex": "#1d4ed8",
         "plot2d": "#2563eb", "plot-polar": "#cc79a7", "plot-multi": "#0072b2",

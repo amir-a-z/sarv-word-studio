@@ -20,6 +20,8 @@ import ast
 import base64
 import builtins as _builtins
 import functools
+import heapq
+import html
 import importlib
 import json
 import logging
@@ -31,14 +33,15 @@ import subprocess
 import sys
 import tempfile
 import textwrap
-import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
+from xml.etree import ElementTree as ET
 
 __version__ = "4.0.0"
 __all__ = [
     "CircuitEngine",
+    "CIRCUIT_FENCE_TAGS",
     "CircuitError",
     "SecurityError",
     "RasterizationError",
@@ -97,10 +100,79 @@ class RasterizationError(CircuitError):
     """خطای تبدیل SVG به تصویر PNG."""
 
 
+_MAX_RASTER_SIDE = 16_384
+_MAX_RASTER_PIXELS = 32_000_000
+_MAX_SVG_CHARS = 12_000_000
+_SVG_NS = "http://www.w3.org/2000/svg"
+_XLINK_NS = "http://www.w3.org/1999/xlink"
+_SVG_OPEN_RE = re.compile(r"""<svg(?=\s|/?>)(?:[^>'"]|"[^"]*"|'[^']*')*>""")
+_SVG_LENGTH_RE = re.compile(r"\s*(\d*\.?\d+(?:[eE][+-]?\d+)?)\s*(px|pt|pc|mm|cm|in|q|%)?\s*", re.I)
+_SVG_DIMS_RE = re.compile(r"""\s(?:width|height)\s*=\s*(?:"[^"]*"|'[^']*')""")
+_SVG_UNIT_PT = {"px": 1.0, "pt": 1.0, "pc": 12.0, "mm": 72 / 25.4, "cm": 72 / 2.54,
+                "in": 72.0, "q": 72 / 101.6}
+
+
 def _png_size(data: bytes) -> Tuple[int, int]:
-    if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n":
+    if len(data) < 33 or not data.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"):
         raise RasterizationError("خروجی شطرنجی‌سازی PNG معتبر نیست")
-    return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+    width, height = int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+    _check_raster_size(width, height)
+    return width, height
+
+
+def _check_raster_size(width: float, height: float) -> None:
+    if (not 0 < width <= _MAX_RASTER_SIDE or not 0 < height <= _MAX_RASTER_SIDE
+            or width * height > _MAX_RASTER_PIXELS):
+        raise RasterizationError(f"ابعاد تصویر خارج از محدودهٔ خروجی PNG است: {width:.0f} × {height:.0f}")
+
+
+def _svg_viewport(svg: str, dpi: float) -> str:
+    """Normalize absolute canvas units, and check its raster size before converting."""
+    if len(svg) > _MAX_SVG_CHARS:
+        raise RasterizationError("اندازهٔ SVG بیش از حد مجاز است")
+    match = _SVG_OPEN_RE.search(svg)
+    if not match:
+        raise RasterizationError("عنصر ریشهٔ SVG یافت نشد")
+    opening = match[0]
+    try:
+        root = ET.fromstring(opening if opening.endswith("/>") else opening + "</svg>")
+    except ET.ParseError as exc:
+        raise RasterizationError(f"ریشهٔ SVG نامعتبر است: {exc}") from exc
+    box = root.get("viewBox")
+    if box:
+        values = re.split(r"[\s,]+", box.strip())
+        if len(values) != 4:
+            raise RasterizationError("viewBox باید چهار عدد داشته باشد")
+        _, _, vb_w, vb_h = (_number(x, "viewBox") for x in values)
+        if vb_w <= 0 or vb_h <= 0:
+            raise RasterizationError("ابعاد viewBox باید مثبت باشند")
+    else:
+        vb_w, vb_h = 300.0, 150.0
+
+    def dimension(name, basis):
+        raw = root.get(name)
+        if raw is None:
+            return None
+        parsed = _SVG_LENGTH_RE.fullmatch(raw)
+        if not parsed:
+            raise RasterizationError(f"واحد یا مقدار «{name}» در SVG معتبر نیست: {raw}")
+        unit = (parsed[2] or "px").lower()
+        magnitude = _number(parsed[1], name, positive=True)
+        return basis * magnitude / 100 if unit == "%" else magnitude * _SVG_UNIT_PT[unit]
+
+    w, h = dimension("width", vb_w), dimension("height", vb_h)
+    if w is None:
+        w = vb_w if h is None or not box else h * (vb_w / vb_h)
+    if h is None:
+        h = vb_h if not box else w * (vb_h / vb_w)
+    scale = dpi / 72
+    _check_raster_size(w * scale, h * scale)
+
+    # Keep the SVG point-based convention used by generated diagrams across all converters.
+    attrs = _SVG_DIMS_RE.sub("", opening[4:-2] if opening.endswith("/>") else opening[4:-1])
+    ending = "/>" if opening.endswith("/>") else ">"
+    normalized = f'<svg{attrs} width="{w:.6f}" height="{h:.6f}"{ending}'
+    return svg[:match.start()] + normalized + svg[match.end():]
 
 
 # ----------------------------------------------------------------------------
@@ -186,10 +258,6 @@ def _persian_font_style_block() -> str:
             f"font-family:'{FONT_PRIMARY}';"
             f"src:url('data:font/ttf;base64,{b64}') format('truetype');"
             f"font-weight:normal;font-style:normal;}}"
-            f"@font-face{{"
-            f"font-family:'{FONT_PRIMARY}';"
-            f"src:url('data:font/ttf;base64,{b64}') format('truetype');"
-            f"font-weight:bold;font-style:normal;}}"
             f"</style></defs>"
         )
     except OSError:
@@ -202,28 +270,31 @@ def _inject_persian_font_if_needed(svg_str: str) -> str:
     style_blk = _persian_font_style_block()
     if not style_blk:
         return svg_str
-    idx = svg_str.find(">")
-    if idx == -1:
+    match = _SVG_OPEN_RE.search(svg_str)
+    if not match or match[0].endswith("/>"):
         return svg_str
-    return svg_str[: idx + 1] + style_blk + svg_str[idx + 1 :]
+    return svg_str[:match.end()] + style_blk + svg_str[match.end():]
 
 
 def svg_to_png(svg_str: str, dpi: int = 150) -> bytes:
     """تبدیل SVG به PNG با کیفیت واقعی DPI و اولویت‌دهی فونت فارسی."""
-    svg_ready = _inject_persian_font_if_needed(svg_str)
-    zoom = float(dpi) / 72.0
+    dpi = _number(dpi, "DPI", positive=True)
+    svg_ready = _inject_persian_font_if_needed(_svg_viewport(svg_str, dpi))
+    zoom = dpi / 72.0
     errs: List[str] = []
 
-    backends: List[str] = (
-        ["resvg", "pymupdf", "cairosvg", "rsvg"]
-        if (has_rtl(svg_ready) and resvg_py is not None)
-        else ["pymupdf", "resvg", "cairosvg", "rsvg"]
+    rtl = has_rtl(svg_ready)
+    backends = (
+        ("resvg", "rsvg", "pymupdf", "cairosvg") if rtl
+        else ("pymupdf", "resvg", "cairosvg", "rsvg")
     )
+    legacy_svg = None
 
     for bk in backends:
         if bk == "pymupdf" and pymupdf is not None:
             try:
-                doc = pymupdf.open(stream=svg_ready.encode("utf-8"), filetype="svg")
+                legacy_svg = _shape_svg_for_legacy_backends(svg_ready) if rtl else svg_ready
+                doc = pymupdf.open(stream=legacy_svg.encode("utf-8"), filetype="svg")
                 try:
                     pix = doc[0].get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
                     data = pix.tobytes("png")
@@ -235,22 +306,34 @@ def svg_to_png(svg_str: str, dpi: int = 150) -> bytes:
                 errs.append(f"pymupdf: {exc}")
         elif bk == "resvg" and resvg_py is not None:
             try:
-                data = resvg_py.svg_to_bytes(svg_string=svg_ready, zoom=zoom)
+                font_path = _find_persian_font_path() if rtl else None
+                opts = {"font_files": [str(font_path)]} if font_path else {}
+                data = resvg_py.svg_to_bytes(svg_string=svg_ready, zoom=zoom, dpi=72.0, **opts)
                 _png_size(data)
                 return data
             except Exception as exc:
                 errs.append(f"resvg_py: {exc}")
         elif bk == "cairosvg" and cairosvg is not None:
             try:
-                data = cairosvg.svg2png(bytestring=svg_ready.encode("utf-8"), scale=zoom)
+                if legacy_svg is None:
+                    legacy_svg = _shape_svg_for_legacy_backends(svg_ready) if rtl else svg_ready
+                cairo_input = legacy_svg
+                if rtl:
+                    family = _persian_font_family()
+                    if family:
+                        cairo_input = cairo_input.replace(f'font-family="{FONT}"', f'font-family="{xesc(family)}"')
+                data = cairosvg.svg2png(bytestring=cairo_input.encode("utf-8"), scale=zoom, dpi=72)
                 _png_size(data)
                 return data
             except Exception as exc:
                 errs.append(f"cairosvg: {exc}")
         elif bk == "rsvg":
+            tool = shutil.which("rsvg-convert")
+            if tool is None:
+                continue
             try:
                 proc = subprocess.run(
-                    ["rsvg-convert", "-z", f"{zoom:.3f}", "-f", "png"],
+                    [tool, "-z", f"{zoom:.3f}", "-f", "png"],
                     input=svg_ready.encode("utf-8"),
                     capture_output=True,
                     timeout=60,
@@ -262,7 +345,9 @@ def svg_to_png(svg_str: str, dpi: int = 150) -> bytes:
             except Exception as exc:
                 errs.append(f"rsvg-convert: {exc}")
 
-    raise RasterizationError("هیچ backend شطرنجی‌سازی در دسترس نیست: " + " | ".join(errs))
+    if not errs:
+        raise RasterizationError("برای تبدیل SVG به PNG به PyMuPDF، resvg-py، CairoSVG یا rsvg-convert نیاز است")
+    raise RasterizationError("تبدیل SVG به PNG ناموفق بود. " + " | ".join(errs))
 
 
 def _svg_to_png_bytes(svg_str: str, dpi: int = 150) -> bytes:
@@ -293,9 +378,45 @@ def shape_text(t: Any) -> str:
     return s
 
 
+_SVG_TEXT_ELEMENT = re.compile(r"(<text\b[^>]*>)(.*?)(</text\s*>)", re.S)
+_SVG_TEXT_MARKUP = re.compile(r"(<[^>]*>)")
+
+
+def _shape_svg_for_legacy_backends(svg: str) -> str:
+    """MuPDF/Cairo SVG text needs visual glyph order; resvg and browsers shape it themselves."""
+    if _ar_shaper is None or _GET_DISPLAY is None:
+        return svg
+
+    def shape_element(match: re.Match) -> str:
+        parts = _SVG_TEXT_MARKUP.split(match[2])
+        for i in range(0, len(parts), 2):
+            logical = html.unescape(parts[i])
+            if has_rtl(logical):
+                parts[i] = xesc(shape_text(logical))
+        return match[1] + "".join(parts) + match[3]
+
+    return _SVG_TEXT_ELEMENT.sub(shape_element, svg)
+
+
+@functools.lru_cache(maxsize=1)
+def _persian_font_family() -> str:
+    path = _find_persian_font_path()
+    if path:
+        try:
+            from PIL import ImageFont
+
+            return ImageFont.truetype(str(path), 12).getname()[0]
+        except (ImportError, OSError):
+            pass
+    return ""
+
+
+_XML_INVALID_TEXT = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+
+
 def xesc(t: Any) -> str:
     return (
-        str(t)
+        _XML_INVALID_TEXT.sub("�", str(t))
         .replace("&", "&amp;")
         .replace("<", "&lt;")
         .replace(">", "&gt;")
@@ -349,7 +470,7 @@ def _single_line_to_tspan(raw_line: str, size: float) -> str:
 
     if "_" not in s and "^" not in s:
         clean = s.replace("{", "").replace("}", "")
-        return xesc(shape_text(clean))
+        return xesc(clean)
 
     segs: List[Tuple[str, float, float]] = []
     buf: List[str] = []
@@ -400,14 +521,14 @@ def _single_line_to_tspan(raw_line: str, size: float) -> str:
     for txt, dy, fs in segs:
         if not txt and abs(dy) < 1e-9:
             continue
-        esc = xesc(shape_text(txt))
+        esc = xesc(txt)
         attrs = ""
         if abs(dy) > 1e-9:
             attrs += f' dy="{dy:.1f}"'
         if abs(fs - size) > 1e-9:
             attrs += f' font-size="{fs:.1f}"'
         parts.append(f"<tspan{attrs}>{esc}</tspan>" if attrs else esc)
-    return "".join(parts) or xesc(shape_text(s))
+    return "".join(parts) or xesc(s)
 
 
 def label_to_svg_text(
@@ -565,7 +686,7 @@ class Svg:
                 label_to_svg_text(str(s), x, y, size=size, anchor=anchor, fill=fill, halo=halo, rotate=rotate, weight=weight)
             )
             return
-        body = s if raw else xesc(shape_text(s))
+        body = s if raw else xesc(s)
         tr = f' transform="rotate({rotate:.1f} {x:.2f} {y:.2f})"' if rotate else ""
         if halo:
             self.body.append(
@@ -701,6 +822,7 @@ class Schematic:
     title: str = ""
     notes: List[str] = field(default_factory=list)
     auto_junctions: bool = True
+    extra_bounds: List[Tuple[float, float, float, float]] = field(default_factory=list)
 
     def add_wire(
         self,
@@ -713,12 +835,21 @@ class Schematic:
         arrow_mid: bool = False,
         bus_width: str = "",
         no_junction: bool = False,
+        *,
+        net: int = -1,
     ) -> None:
-        clean = [(float(p[0]), float(p[1])) for p in pts]
+        clean: List[Pt] = []
+        for x, y in pts:
+            p = (float(x), float(y))
+            if not all(map(math.isfinite, p)):
+                raise CircuitError("مختصات سیم باید اعداد متناهی باشند")
+            if not clean or clean[-1] != p:
+                clean.append(p)
         if len(clean) >= 2:
             self.wires.append(
                 Wire(
                     clean,
+                    net=net,
                     dashed=dashed,
                     color=color,
                     sw=sw,
@@ -808,13 +939,10 @@ def _arc_sweep(ux: float, uy: float) -> int:
 
 
 def _pt_on_seg(p: Pt, a: Pt, b: Pt, eps: float = 0.9) -> bool:
-    ux, uy, d = unit(a, b)
-    if d < 1e-9:
-        return math.hypot(p[0] - a[0], p[1] - a[1]) < eps
-    t = ((p[0] - a[0]) * ux + (p[1] - a[1]) * uy) / d
-    if not (-0.02 <= t <= 1.02):
-        return False
-    return math.hypot(p[0] - (a[0] + ux * d * t), p[1] - (a[1] + uy * d * t)) < eps
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    length_sq = dx * dx + dy * dy
+    t = clamp(((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / length_sq, 0, 1) if length_sq else 0
+    return (p[0] - a[0] - t * dx) ** 2 + (p[1] - a[1] - t * dy) ** 2 <= eps * eps
 
 
 def _obb(mx, my, ux, uy, nx, ny, ha, hp) -> Tuple[float, float, float, float]:
@@ -832,57 +960,58 @@ def _point_on_block_border(p: Pt, blocks: List[BlockBox], eps: float = 2.5) -> b
     return False
 
 
-def compute_junctions(sch: Schematic) -> None:
-    if not sch.auto_junctions:
-        return
-    deg: Dict[Pt, int] = {}
-    touch: Dict[Pt, List[int]] = {}
+class _WireGeometry:
+    """Index wire segments for endpoint, junction and crossing queries."""
 
-    def bump(p: Pt, wid: int, n: int):
-        sp = snap(p)
-        deg[sp] = deg.get(sp, 0) + n
-        touch.setdefault(sp, [])
-        if wid not in touch[sp]:
-            touch[sp].append(wid)
+    _CELL = 128.0
+    _MAX_BUCKETS = 64
 
-    active_wires = [(wi, w) for wi, w in enumerate(sch.wires) if not w.no_junction]
-    segs = [(w.pts[i], w.pts[i + 1], wi) for wi, w in active_wires for i in range(len(w.pts) - 1)]
-    for wi, w in active_wires:
-        for i, p in enumerate(w.pts):
-            n = (1 if i > 0 else 0) + (1 if i < len(w.pts) - 1 else 0)
-            if n:
-                bump(p, wi, n)
-
-    ends = [(w.pts[0], wi) for wi, w in active_wires] + [(w.pts[-1], wi) for wi, w in active_wires]
-    for c in sch.comps:
-        for p in set(c.pins.values()):
-            ends.append((p, -1))
-
-    for p, wid in ends:
-        for a, b, swid in segs:
-            if swid == wid:
+    def __init__(self, wires: Sequence[Wire]):
+        self.segments: List[Tuple[Pt, Pt, int]] = []
+        self.buckets: Dict[Tuple[int, int], List[int]] = {}
+        self.wide: List[int] = []
+        for wid, wire in enumerate(wires):
+            if wire.no_junction:
                 continue
-            if math.hypot(p[0] - a[0], p[1] - a[1]) < 0.9 or math.hypot(p[0] - b[0], p[1] - b[1]) < 0.9:
-                continue
-            if _pt_on_seg(p, a, b):
-                bump(p, swid, 2)
-                bump(p, wid if wid >= 0 else -2, 1)
+            for a, b in zip(wire.pts, wire.pts[1:]):
+                if a == b:
+                    continue
+                idx = len(self.segments)
+                self.segments.append((a, b, wid))
+                cells = self._cells(a, b)
+                if cells is None:
+                    self.wide.append(idx)
+                else:
+                    for cell in cells:
+                        self.buckets.setdefault(cell, []).append(idx)
 
-    for c in sch.comps:
-        for p in set(c.pins.values()):
-            bump(p, -1, 1)
+    def _cells(self, a: Pt, b: Pt, pad: float = 0.0):
+        x0 = math.floor((min(a[0], b[0]) - pad) / self._CELL)
+        x1 = math.floor((max(a[0], b[0]) + pad) / self._CELL)
+        y0 = math.floor((min(a[1], b[1]) - pad) / self._CELL)
+        y1 = math.floor((max(a[1], b[1]) + pad) / self._CELL)
+        if (x1 - x0 + 1) * (y1 - y0 + 1) > self._MAX_BUCKETS:
+            return None
+        return ((x, y) for x in range(x0, x1 + 1) for y in range(y0, y1 + 1))
 
-    open_snapped = {snap(op) for op in sch.open_dots}
-    for p, dgr in deg.items():
-        if p in open_snapped or _point_on_block_border(p, sch.blocks):
-            continue
-        wire_ids = [i for i in touch.get(p, []) if i >= 0]
-        if dgr >= 3 and wire_ids:
-            if p not in sch.dots:
-                sch.dots.append(p)
+    def candidates(self, a: Pt, b: Pt, pad: float = 0.0):
+        cells = self._cells(a, b, pad)
+        if cells is None:
+            return range(len(self.segments))
+        indices = set(self.wide)
+        for cell in cells:
+            indices.update(self.buckets.get(cell, ()))
+        return sorted(indices)
+
+    def at(self, point: Pt):
+        for i in self.candidates(point, point, 0.9):
+            a, b, wid = self.segments[i]
+            if _pt_on_seg(point, a, b):
+                yield a, b, wid
 
 
-def wire_nets(sch: Schematic) -> List[int]:
+def wire_nets(sch: Schematic, geometry: Optional[_WireGeometry] = None) -> List[int]:
+    geometry = geometry or _WireGeometry(sch.wires)
     parent = list(range(len(sch.wires)))
 
     def find(a):
@@ -896,54 +1025,100 @@ def wire_nets(sch: Schematic) -> List[int]:
         if ra != rb:
             parent[ra] = rb
 
-    seen: Dict[Pt, int] = {}
-    for wi, w in enumerate(sch.wires):
-        for p in w.pts:
-            sp = snap(p)
-            if sp in seen:
-                union(seen[sp], wi)
-            else:
-                seen[sp] = wi
-
-    segs = [(w.pts[i], w.pts[i + 1], wi) for wi, w in enumerate(sch.wires) for i in range(len(w.pts) - 1)]
-    for wi, w in enumerate(sch.wires):
-        for p in (w.pts[0], w.pts[-1]):
-            for a, b, wj in segs:
-                if wj == wi:
-                    continue
-                if math.hypot(p[0] - a[0], p[1] - a[1]) < 0.9 or math.hypot(p[0] - b[0], p[1] - b[1]) < 0.9:
-                    continue
-                if _pt_on_seg(p, a, b):
-                    union(wi, wj)
-
+    known: Dict[int, int] = {}
+    vertices: Dict[Pt, List[int]] = {}
+    for wi, wire in enumerate(sch.wires):
+        if wire.no_junction:
+            continue
+        if wire.net >= 0:
+            union(wi, known.setdefault(wire.net, wi))
+            continue
+        for p in set(wire.pts):
+            vertices.setdefault(p, []).append(wi)
+    for p, wids in vertices.items():
+        first = wids[0]
+        for _, _, other in geometry.at(p):
+            if sch.wires[other].net < 0:
+                union(first, other)
+    for p in sch.dots:
+        connected = [wid for _, _, wid in geometry.at(p) if sch.wires[wid].net < 0]
+        for wid in connected[1:]:
+            union(connected[0], wid)
     return [find(i) for i in range(len(sch.wires))]
 
 
-def find_hops(sch: Schematic, nets: List[int]) -> List[Tuple[Pt, float]]:
+def compute_junctions(
+    sch: Schematic, geometry: Optional[_WireGeometry] = None, nets: Optional[List[int]] = None,
+) -> List[Pt]:
+    """Return visual junctions without changing the user-supplied dots in the schematic."""
+    dots = list(dict.fromkeys(sch.dots))
+    if not sch.auto_junctions:
+        return dots
+    geometry = geometry or _WireGeometry(sch.wires)
+    nets = wire_nets(sch, geometry) if nets is None else nets
+    open_pts = {snap(p) for p in sch.open_dots}
+    marked = {snap(p) for p in dots} | open_pts
+
+    points: Dict[Pt, Pt] = {}
+    for wire in sch.wires:
+        if not wire.no_junction:
+            for p in wire.pts:
+                points.setdefault(snap(p), p)
+    terminals: Dict[Pt, int] = {}
+    for c in sch.comps:
+        if c.kind in ("WIRE", "OPEN"):
+            continue
+        for p in set(c.pins.values()):
+            key = snap(p)
+            points.setdefault(key, p)
+            terminals[key] = terminals.get(key, 0) + 1
+    for p in sch.grounds:
+        key = snap(p)
+        points.setdefault(key, p)
+        terminals[key] = terminals.get(key, 0) + 1
+
+    for key, p in points.items():
+        if key in marked or _point_on_block_border(p, sch.blocks):
+            continue
+        rays: Dict[int, Set[Pt]] = {}
+        for a, b, wid in geometry.at(p):
+            directions = rays.setdefault(nets[wid], set())
+            for q in (a, b):
+                x, y, distance = unit(p, q)
+                if distance > 0.9:
+                    directions.add((round(x, 2), round(y, 2)))
+        if len(rays) == 1 and len(next(iter(rays.values()))) + terminals.get(key, 0) >= 3:
+            dots.append(p)
+    return dots
+
+
+def find_hops(
+    sch: Schematic, nets: List[int], geometry: Optional[_WireGeometry] = None,
+) -> List[Tuple[Pt, float]]:
+    geometry = geometry or _WireGeometry(sch.wires)
     hops: List[Tuple[Pt, float]] = []
-    segs = [(w.pts[i], w.pts[i + 1], wi) for wi, w in enumerate(sch.wires) for i in range(len(w.pts) - 1)]
-
-    def inside_obstacle(p: Pt) -> bool:
-        for c in sch.comps:
-            x0, y0, x1, y1 = c.bbox
-            if c.kind != "WIRE" and x0 - 3 <= p[0] <= x1 + 3 and y0 - 3 <= p[1] <= y1 + 3:
-                return True
-        for b in sch.blocks:
-            x0, y0, x1, y1 = b.bbox
-            if x0 - 3 <= p[0] <= x1 + 3 and y0 - 3 <= p[1] <= y1 + 3:
-                return True
-        return False
-
-    for i in range(len(segs)):
-        for j in range(i + 1, len(segs)):
-            a1, a2, wi = segs[i]
-            b1, b2, wj = segs[j]
+    obstacles = [c.bbox for c in sch.comps if c.kind != "WIRE"] + [b.bbox for b in sch.blocks]
+    occupied: Dict[Tuple[int, int], List[Pt]] = {}
+    for i, (a1, a2, wi) in enumerate(geometry.segments):
+        for j in geometry.candidates(a1, a2):
+            if j <= i:
+                continue
+            b1, b2, wj = geometry.segments[j]
             if nets[wi] == nets[wj]:
                 continue
             p = seg_intersect(a1, a2, b1, b2)
-            if p and not inside_obstacle(p):
-                if all(math.hypot(p[0] - q[0], p[1] - q[1]) > 2.5 for q, _ in hops):
-                    hops.append((p, math.degrees(math.atan2(a2[1] - a1[1], a2[0] - a1[0]))))
+            if p is None:
+                continue
+            x, y = p
+            if any(x0 - 3 <= x <= x1 + 3 and y0 - 3 <= y <= y1 + 3 for x0, y0, x1, y1 in obstacles):
+                continue
+            cell_x, cell_y = math.floor(x / 2.5), math.floor(y / 2.5)
+            if any(math.hypot(x - q[0], y - q[1]) <= 2.5
+                   for dx in (-1, 0, 1) for dy in (-1, 0, 1)
+                   for q in occupied.get((cell_x + dx, cell_y + dy), ())):
+                continue
+            occupied.setdefault((cell_x, cell_y), []).append(p)
+            hops.append((p, math.degrees(math.atan2(a2[1] - a1[1], a2[0] - a1[0]))))
     return hops
 
 
@@ -1026,9 +1201,10 @@ def _draw_ground(svg: Svg, gx: float, gy: float):
 
 
 def schematic_to_svg(sch: Schematic) -> str:
-    compute_junctions(sch)
-    nets = wire_nets(sch)
-    hops = find_hops(sch, nets)
+    geometry = _WireGeometry(sch.wires)
+    nets = wire_nets(sch, geometry)
+    dots = compute_junctions(sch, geometry, nets)
+    hops = find_hops(sch, nets, geometry)
     norm_labels = _resolve_label_collisions(_normalize_labels(sch.labels))
 
     xs: List[float] = []
@@ -1059,18 +1235,27 @@ def schematic_to_svg(sch: Schematic) -> str:
         else:
             xs.extend([lx - lw / 2.0 - 4.0, lx + lw / 2.0 + 4.0])
         ys.extend([ly - lh / 2.0 - 6.0, ly + lh / 2.0 + 6.0])
-    for p in sch.dots + sch.open_dots:
+    for p in dots + sch.open_dots:
         xs.extend([p[0] - 5.0, p[0] + 5.0])
         ys.extend([p[1] - 5.0, p[1] + 5.0])
     for g in sch.grounds:
         xs.extend([g[0] - 15.0, g[0] + 15.0])
         ys.extend([g[1], g[1] + 25.0])
 
+    for x0, y0, x1, y1 in sch.extra_bounds:
+        xs.extend((x0, x1))
+        ys.extend((y0, y1))
     if not xs:
         xs, ys = [0.0, 120.0], [0.0, 100.0]
+    if sch.title:
+        title_width, title_height = _estimate_label_size(sch.title, 15.5)
+        center_x = (min(xs) + max(xs)) / 2
+        xs.extend((center_x - title_width / 2, center_x + title_width / 2))
+    else:
+        title_height = 0
 
     pad = 42.0
-    title_pad = 30.0 if sch.title else 0.0
+    title_pad = max(30.0, title_height) if sch.title else 0.0
     min_x, max_x = min(xs) - pad, max(xs) + pad
     min_y, max_y = min(ys) - pad - title_pad, max(ys) + pad
     w = max(260.0, max_x - min_x)
@@ -1121,7 +1306,7 @@ def schematic_to_svg(sch: Schematic) -> str:
     inner.extend(sch.extra_svg)
 
     tmp = Svg(10, 10)
-    for p in sch.dots:
+    for p in dots:
         tmp.circle(p[0], p[1], 3.6, fill=INK, stroke=INK, sw=1)
     for p in sch.open_dots:
         tmp.circle(p[0], p[1], 4.2, fill="#ffffff", stroke=INK, sw=2.1)
@@ -1135,7 +1320,7 @@ def schematic_to_svg(sch: Schematic) -> str:
             )
         )
     if sch.title:
-        tmp.text((min_x + max_x) / 2.0, min_y + 24.0, sch.title, size=15.5, halo=0)
+        tmp.text(min_x + w / 2, min_y + max(24.0, title_height / 2 + 5), sch.title, size=15.5, halo=0)
     inner.extend(tmp.body)
 
     raw_svg = (
@@ -1734,7 +1919,7 @@ def _m_bjt(loc: _Local, pnp: bool):
     loc.pins["collector"], loc.pins["base"], loc.pins["emitter"] = loc.pins["C"], loc.pins["B"], loc.pins["E"]
 
 
-def _m_fet(loc: _Local, p_ch: bool = False, jfet: bool = False, igbt: bool = False):
+def _m_fet(loc: _Local, p_ch: bool = False, jfet: bool = False, igbt: bool = False, bulk: bool = False):
     if jfet:
         loc.L(-16, 0, -5, 0)
         loc.L(-5, -13, -5, 13, sw=2.8)
@@ -1758,7 +1943,9 @@ def _m_fet(loc: _Local, p_ch: bool = False, jfet: bool = False, igbt: bool = Fal
     loc.L(-5, 0, 10, 0)
     loc.L(-5, 10, 10, 10)
     loc.L(10, -10, 10, -14)
-    loc.L(10, 0, 10, 14)
+    loc.L(10, 10 if bulk else 0, 10, 14)
+    if bulk:
+        loc.pin("B", 10, 0, stub=12, dx=1)
     if not p_ch:
         loc.ARROW((-4.0, 0.0), math.pi, length=6.5)
     else:
@@ -2110,8 +2297,8 @@ GATE_SHAPES = {"AND", "OR", "NAND", "NOR", "XOR", "XNOR", "NOT", "BUF", "TRI", "
 def _m_gate(loc: _Local, g: str, nin: int = 2):
     bubble_out = g in ("NAND", "NOR", "XNOR", "NOT")
     base = g[1:] if g in ("NAND", "NOR") else ("XOR" if g == "XNOR" else g)
-    w = 36.0
     h = max(26.0, 12.0 * max(nin, 2))
+    w = max(36.0, h / 2.0 + 14.0) if base == "AND" else 36.0
     x_back = -w / 2.0
     x_nose = w / 2.0
     if base == "AND":
@@ -2148,10 +2335,8 @@ def _m_gate(loc: _Local, g: str, nin: int = 2):
         loc.P([(-6, 4), (-6, -1), (0, -1)], close=False, sw=1.6)
 
     n_eff = 1 if base in ("NOT", "BUF", "TRI", "SCHMITT") else max(nin, 1)
-    ys: List[float] = []
     for i in range(n_eff):
         y = 0.0 if n_eff == 1 else (-h / 2.0 + (i + 0.5) * h / n_eff)
-        ys.append(y)
         if base in ("OR", "XOR"):
             t = (y + h / 2.0) / h
             attach_x = lead_x + 2.0 * (1.0 - t) * t * 11.0
@@ -2159,7 +2344,7 @@ def _m_gate(loc: _Local, g: str, nin: int = 2):
             attach_x = lead_x
         loc.L(lead_x - 11.0, y, attach_x, y, sw=2.2)
         loc.pin(f"in{i + 1}", lead_x - 11.0, y)
-    loc.pin("in", lead_x - 11.0, ys[0] if ys else 0.0)
+    loc.pins["in"] = loc.pins["in1"]
     loc.L(bx, 0.0, bx + 11.0, 0.0, sw=2.2)
     loc.pin("out", bx + 11.0, 0.0)
 
@@ -2240,6 +2425,8 @@ def add_two_pin(
     i_side: int = 1,
     i_invert: bool = False,
     i_pos: float = 0.16,
+    *,
+    draw_wire: bool = True,
 ) -> Comp:
     k_up = kind.upper().replace(" ", "_")
     drawer = TWO_PIN.get(k_up, TWO_PIN["WIRE"])
@@ -2248,6 +2435,8 @@ def add_two_pin(
 
     dp1, dp2 = (p2, p1) if invert else (p1, p2)
     bbox = drawer(tmp, dp1, dp2, dash, mirror)
+    if k_up == "WIRE" and not draw_wire:
+        tmp.body.clear()
 
     ux, uy, d, nx, ny, mx, my = _seg_frame(p1, p2)
     is_big = k_up in (
@@ -2326,10 +2515,14 @@ def add_multi(
     nin: int = 2,
     xscale: float = 1.0,
     yscale: float = 1.0,
+    *,
+    bulk: bool = False,
 ) -> Comp:
     kind_u = kind.upper()
     loc = _Local(Svg(10, 10), center[0], center[1], rot=rot, xscale=xscale, yscale=yscale)
-    if kind_u in GATE_SHAPES:
+    if bulk and kind_u in ("NMOS", "PMOS"):
+        _m_fet(loc, p_ch=kind_u == "PMOS", bulk=True)
+    elif kind_u in GATE_SHAPES:
         _m_gate(loc, kind_u, nin)
     elif kind_u in MULTI_PIN:
         MULTI_PIN[kind_u](loc)
@@ -2394,25 +2587,32 @@ def _read_balanced(s: str, start: int, open_ch: str, close_ch: str) -> Tuple[str
     """خواندن ایمن بلوک متوازن با آکولاد/براکت/پرانتز تودرتو (رفع باگ حذف برچسب‌های تودرتو)."""
     if start >= len(s) or s[start] != open_ch:
         return "", start
-    depth = 0
+    depth = brace_depth = 0
     in_math = False
     i = start
-    n = len(s)
-    while i < n:
+    while i < len(s):
         ch = s[i]
-        if ch == "\\" and i + 1 < n:
+        if ch == "\\" and i + 1 < len(s):
             i += 2
             continue
-        if ch == "$" and open_ch != "$":
-            in_math = not in_math
+        if open_ch != "{":
+            if ch == "{":
+                brace_depth += 1
+            elif ch == "}":
+                brace_depth = max(0, brace_depth - 1)
+            elif ch == "$" and not brace_depth:
+                in_math = not in_math
+            if brace_depth or in_math:
+                i += 1
+                continue
         if ch == open_ch:
             depth += 1
         elif ch == close_ch:
             depth -= 1
             if depth == 0:
-                return s[start + 1 : i], i + 1
+                return s[start + 1:i], i + 1
         i += 1
-    return s[start + 1 :], n
+    raise CircuitError(f"جداکنندهٔ «{open_ch}» در ورودی بسته نشده است")
 
 
 def _split_top_level(s: str, sep: str = ",") -> List[str]:
@@ -2436,12 +2636,12 @@ def _split_top_level(s: str, sep: str = ",") -> List[str]:
                 depth += 1
             elif ch in "}])":
                 depth = max(0, depth - 1)
-            elif ch == sep and depth == 0:
+            elif depth == 0 and s.startswith(sep, i):
                 part = "".join(buf).strip()
                 if part:
                     out.append(part)
                 buf.clear()
-                i += 1
+                i += len(sep)
                 continue
         buf.append(ch)
         i += 1
@@ -2559,28 +2759,25 @@ CT_MULTI: List[Tuple[str, str]] = [
 ] + [(r"\b(" + k.lower() + r")\b", k) for k in IC_DEFS]
 
 
+_CT_STYLE_ONLY = {
+    "-", "invert", "mirror", "dashed", "densely dashed", "dotted", "thin", "thick", "very thick", "draw",
+    "american", "european", "*-*", "*-", "-*", "o-o", "o-", "-o", "*-o", "o-*", "->", "<-", "<->",
+}
+_CT_KIND_PATTERNS = [(re.compile(p), kind, multi) for registry, multi in
+                     ((CT_TWO_PIN, False), (CT_MULTI, True)) for p, kind in registry]
+
+
 def _ct_kind(spec: str) -> Tuple[str, bool]:
-    """تشخیص نوع قطعه از روی بخش‌های بدون مساویِ آپشن‌های `to[...]` یا `\node[...]`."""
-    tokens = _split_top_level(spec)
-    bare_parts: List[str] = []
-    for tok in tokens:
-        if "=" in tok:
-            continue
-        low = tok.strip().lower()
-        if low in ("invert", "mirror", "dashed", "dotted", "thick", "very thick", "draw",
-                   "*-*", "*-", "-*", "o-o", "o-", "-o", "*-o", "o-*", "->", "<-", "<->"):
-            continue
-        bare_parts.append(low)
-    sc = " , ".join(bare_parts)
-    if not sc:
+    """Resolve component aliases without mistaking arbitrary TikZ options for wires."""
+    tokens = [token.strip().casefold() for token in _split_top_level(spec) if "=" not in token]
+    names = [name for name in tokens if name not in _CT_STYLE_ONLY and name not in _STROKE_COLORS]
+    if not names:
         return "WIRE", False
-    for pat, k in CT_TWO_PIN:
-        if re.search(pat, sc):
-            return k, False
-    for pat, k in CT_MULTI:
-        if re.search(pat, sc):
-            return k, True
-    return "WIRE", False
+    for name in names:
+        for pattern, kind, multi in _CT_KIND_PATTERNS:
+            if pattern.fullmatch(name):
+                return ("R_IEC" if kind == "R" and "european" in tokens else kind), multi
+    return "", False
 
 
 def _strip_outer_braces_or_dollars(val: str) -> str:
@@ -2601,6 +2798,8 @@ def _parse_to_spec(spec: str) -> Dict[str, Any]:
         "kind": kind,
         "is_multi": is_multi,
         "label": "",
+        "value": "",
+        "name": "",
         "label_side": 1,
         "v_label": "",
         "v_side": 0,
@@ -2645,7 +2844,11 @@ def _parse_to_spec(spec: str) -> Dict[str, Any]:
         elif k == "l_":
             info["label"] = v
             info["label_side"] = -1
-        elif k.startswith("v"):
+        elif k in ("a", "a_", "a^"):
+            info["value"] = v
+        elif k == "name":
+            info["name"] = v
+        elif re.fullmatch(r"v[_^<>]*", k):
             info["v_label"] = v
             if "_" in k:
                 info["v_side"] = -1
@@ -2653,7 +2856,7 @@ def _parse_to_spec(spec: str) -> Dict[str, Any]:
                 info["v_side"] = 1
             if "<" in k:
                 info["v_invert"] = True
-        elif k.startswith("i"):
+        elif re.fullmatch(r"i[_^<>]*", k):
             info["i_label"] = v
             if "_" in k:
                 info["i_side"] = -1
@@ -2667,7 +2870,7 @@ def _parse_to_spec(spec: str) -> Dict[str, Any]:
 
 
 def _parse_draw_style(opt_str: str) -> Dict[str, Any]:
-    """استخراج جهت پیکان‌ها، ضخامت، رنگ و خط‌چین از `\draw[...]`."""
+    r"""استخراج جهت پیکان‌ها، ضخامت، رنگ و خط‌چین از `\draw[...]`."""
     st = {
         "arrow_start": False,
         "arrow_end": False,
@@ -2768,54 +2971,64 @@ def _draw_curly_brace(p1: Pt, p2: Pt, label: str = "") -> Tuple[List[str], Optio
 
 
 def _split_tikz_statements(text: str) -> List[str]:
-    """جداکردن دستورات TikZ (منتهی به `;`) بدون شکستن داخل آکولاد یا براکت."""
-    stmts: List[str] = []
-    buf: List[str] = []
-    depth = 0
-    i, n = 0, len(text)
-    while i < n:
+    """Split top-level TikZ statements without treating label punctuation as syntax."""
+    out: List[str] = []
+    start = 0
+    brace_depth = 0
+    delimiters: List[str] = []
+    matching = {"[": "]", "(": ")"}
+    i = 0
+    while i < len(text):
         ch = text[i]
-        if ch == "\\" and i + 1 < n:
-            buf.append(ch)
-            buf.append(text[i + 1])
+        if ch == "\\":
             i += 2
             continue
-        if ch in "{[(":
-            depth += 1
-        elif ch in "}])":
-            depth = max(0, depth - 1)
-        elif ch == ";" and depth == 0:
-            st = "".join(buf).strip()
-            if st:
-                stmts.append(st)
-            buf.clear()
-            i += 1
-            continue
-        buf.append(ch)
+        if ch == "{":
+            brace_depth += 1
+        elif ch == "}":
+            brace_depth = max(0, brace_depth - 1)
+        elif not brace_depth:
+            if ch in matching:
+                delimiters.append(matching[ch])
+            elif delimiters and delimiters[-1] == ch:
+                delimiters.pop()
+            elif ch == ";" and not delimiters:
+                part = text[start:i].strip()
+                if part:
+                    out.append(part)
+                start = i + 1
         i += 1
-    rem = "".join(buf).strip()
-    if rem:
-        stmts.append(rem)
-    return stmts
+    tail = text[start:].strip()
+    if tail:
+        out.append(tail)
+    return out
 
 
 def _extract_tikz_body_and_opts(code: str) -> Tuple[str, str]:
     clean_lines = [re.sub(r"(?<!\\)%.*$", "", ln).strip() for ln in (code or "").splitlines()]
     text = "\n".join(ln for ln in clean_lines if ln)
-    m = re.search(r"\\begin\{(?:circuitikz|tikzpicture)\}\s*", text, re.I)
+    m = re.search(r"\\begin\{(circuitikz|tikzpicture)\}\s*", text, re.I)
     begin_opts = ""
     if m:
         pos = m.end()
         if pos < len(text) and text[pos] == "[":
             begin_opts, pos = _read_balanced(text, pos, "[", "]")
-        end_m = re.search(r"\\end\{(?:circuitikz|tikzpicture)\}", text[pos:], re.I)
+        end_m = re.search(rf"\\end\{{{re.escape(m[1])}\}}", text[pos:], re.I)
         body = text[pos : pos + end_m.start()] if end_m else text[pos:]
         return body, begin_opts
     return text, ""
 
 
+_CT_TO = re.compile(r"to\b")
+_CT_RECT = re.compile(r"rectangle\b", re.I)
+_CT_CYCLE = re.compile(r"cycle\b", re.I)
+_CT_NODE = re.compile(r"\\?node\b")
+_CT_COORDINATE = re.compile(r"coordinate\b")
+_CT_CIRCLE = re.compile(r"circle\b", re.I)
+
+
 def parse_circuitikz(code: str) -> Schematic:
-    """
+    r"""
     پارسر پیشرفتهٔ CircuiTikZ / TikZ نسخه 4.0:
       - نام‌های استاندارد طولانی (american voltage source، european resistor و...)
       - اعمال واقعی invert، mirror، v=، i=، o-o، *-* و -- cycle
@@ -2825,6 +3038,8 @@ def parse_circuitikz(code: str) -> Schematic:
     """
     sch = Schematic()
     body, begin_opts = _extract_tikz_body_and_opts(code)
+    if len(re.findall(r"^\s*\\begin\{(?:circuitikz|tikzpicture)\}", code, re.M)) > 1:
+        sch.notes.append("رندر داخلی TikZ فقط محیط اول را رسم می‌کند؛ برای چند محیط از tikz-latex استفاده کنید")
 
     # استخراج مقیاس و استایل‌های سفارشی (مانند box/.style={...}) از هدر محیط
     scale = 1.0
@@ -2844,8 +3059,6 @@ def parse_circuitikz(code: str) -> Schematic:
     named_pts: Dict[str, Pt] = {}          # نام -> مختصات TikZ (واحد U)
     blocks_by_id: Dict[str, BlockBox] = {}
     comps_by_id: Dict[str, Comp] = {}
-    created_cids: Set[str] = set()
-
     def expand_node_opts(raw_opts: str) -> str:
         expanded: List[str] = []
         for t in _split_top_level(raw_opts):
@@ -2935,7 +3148,6 @@ def parse_circuitikz(code: str) -> Schematic:
         if cid:
             blocks_by_id[cid] = bx
             named_pts[cid] = _inv_u(center_px)
-            created_cids.add(cid)
         return bx
 
     def is_box_node_opts(opts_str: str) -> bool:
@@ -2947,7 +3159,7 @@ def parse_circuitikz(code: str) -> Schematic:
             return
         low = opts_str.lower()
         m_pos = re.search(r"\bpos\s*=\s*([0-9.]+)", low)
-        frac = float(m_pos.group(1)) if m_pos else 0.5
+        frac = clamp(float(m_pos.group(1)), 0.0, 1.0) if m_pos else 0.5
         px = p1[0] + (p2[0] - p1[0]) * frac
         py = p1[1] + (p2[1] - p1[1]) * frac
         anchor = "middle"
@@ -2966,77 +3178,97 @@ def parse_circuitikz(code: str) -> Schematic:
             oy = -12.0
         sch.add_label((px + ox, py + oy), label_txt, size=11.5, anchor=anchor, bg="#ffffff", pinned=True)
 
-    statements = _split_tikz_statements(body)
+    def register_point(name: str, point: Pt) -> None:
+        if name:
+            if name in named_pts:
+                raise CircuitError(f"نام گرهٔ «{name}» در TikZ تکراری است")
+            named_pts[name] = _inv_u(point)
 
-    # ---- پاس اول: پیش‌اسکن `\coordinate` و `\node` مستقل (برای رفع ارجاعات جلو-به-عقب) ----
+    def place_node(point: Pt, opts: str, name: str, label: str) -> None:
+        full = expand_node_opts(opts)
+        low = full.casefold()
+        tokens = {tok.casefold().strip() for tok in _split_top_level(full)}
+        kind, is_multi = _ct_kind(full)
+        if "ground" in tokens or "gnd" in tokens:
+            sch.grounds.append(point)
+            register_point(name, point)
+        elif tokens.intersection(("circ", "ocirc")):
+            (sch.open_dots if "ocirc" in tokens else sch.dots).append(point)
+            register_point(name, point)
+        elif is_multi:
+            rot = re.search(r"\brotate\s*=\s*([+-]?\d*\.?\d+)", low)
+            label = _parse_to_spec(full)["label"] or label or name
+            comp = add_multi(
+                sch, kind, point, rot=float(rot[1]) if rot else 0.0, cid=name, label=label,
+                xscale=-1.0 if re.search(r"\bxscale\s*=\s*-1\b", low) else 1.0,
+                yscale=-1.0 if re.search(r"\byscale\s*=\s*-1\b", low) else 1.0,
+            )
+            register_point(name, point)
+            if name:
+                comps_by_id[name] = comp
+        elif is_box_node_opts(full):
+            if name and name in named_pts:
+                raise CircuitError(f"نام گرهٔ «{name}» در TikZ تکراری است")
+            make_block_node(name, point, full, label)
+        else:
+            register_point(name, point)
+            if label.strip():
+                oy = 18.0 if "below" in low else (-14.0 if "above" in low else -10.0)
+                ox = 12.0 if "right" in low else (-12.0 if "left" in low else 0.0)
+                anchor = "start" if ox > 0 else ("end" if ox < 0 else "middle")
+                sch.add_label((point[0] + ox, point[1] + oy), label.strip(), size=12.0, anchor=anchor, pinned=True)
+
+    def skip_spaces(text: str, pos: int) -> int:
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+        return pos
+
+    statements = _split_tikz_statements(body)
+    definitions: List[Tuple[str, str, str, str, bool]] = []
     for stmt in statements:
-        s = stmt.strip()
-        if s.startswith(r"\coordinate"):
-            m_c = re.match(r"^\\coordinate\s*(?:\[[^\]]*\])?\s*\(([^)]+)\)\s*at\s*\(", s)
-            if m_c:
-                cname = m_c.group(1).strip()
-                c_inner, _ = _read_balanced(s, m_c.end() - 1, "(", ")")
-                pt = resolve_base_point(c_inner)
-                if pt:
-                    named_pts[cname] = pt
-        elif s.startswith(r"\node"):
-            pos = 5
-            n = len(s)
-            opts_str, nm, at_inner, label_txt = "", "", "", ""
-            while pos < n:
-                while pos < n and s[pos].isspace():
-                    pos += 1
-                if pos >= n:
-                    break
-                if s[pos] == "[":
-                    opts_str, pos = _read_balanced(s, pos, "[", "]")
-                elif s[pos] == "(":
-                    nm, pos = _read_balanced(s, pos, "(", ")")
-                    nm = nm.strip()
-                elif s.startswith("at", pos) and (pos + 2 < n and not s[pos + 2].isalnum()):
-                    pos += 2
-                    while pos < n and s[pos].isspace():
-                        pos += 1
-                    if pos < n and s[pos] == "(":
-                        at_inner, pos = _read_balanced(s, pos, "(", ")")
-                elif s[pos] == "{":
-                    label_txt, pos = _read_balanced(s, pos, "{", "}")
-                    break
-                else:
-                    pos += 1
-            if at_inner:
-                pt_px = resolve_coord(at_inner, (0.0, 0.0), 0)
-                if pt_px is not None:
-                    low_o = expand_node_opts(opts_str).lower()
-                    kind, is_multi = _ct_kind(opts_str)
-                    if "ground" in low_o or re.search(r"\bgnd\b", low_o):
-                        sch.grounds.append(pt_px)
-                        if nm:
-                            named_pts[nm] = _inv_u(pt_px)
-                    elif is_multi and (not nm or nm not in created_cids):
-                        mr = re.search(r"rotate\s*=\s*(-?\d+(?:\.\d+)?)", low_o)
-                        rot = float(mr.group(1)) if mr else 0.0
-                        xs_m = -1.0 if "xscale=-1" in low_o.replace(" ", "") else 1.0
-                        ys_m = -1.0 if "yscale=-1" in low_o.replace(" ", "") else 1.0
-                        lab_m = re.search(r"\bl\s*=\s*(?:\$([^$]*)\$|\{([^}]*)\})", opts_str)
-                        lab = (lab_m.group(1) or lab_m.group(2) or label_txt or nm) if lab_m else (label_txt or nm)
-                        c = add_multi(sch, kind, pt_px, rot=rot, cid=nm, label=lab, xscale=xs_m, yscale=ys_m)
-                        if nm:
-                            comps_by_id[nm] = c
-                            named_pts[nm] = _inv_u(pt_px)
-                            created_cids.add(nm)
-                    elif is_box_node_opts(opts_str) and (not nm or nm not in created_cids):
-                        make_block_node(nm, pt_px, opts_str, label_txt)
-                    else:
-                        if nm:
-                            named_pts[nm] = _inv_u(pt_px)
-                        if label_txt.strip():
-                            oy = -10.0
-                            if "below" in low_o:
-                                oy = 18.0
-                            elif "above" in low_o:
-                                oy = -14.0
-                            sch.add_label((pt_px[0], pt_px[1] + oy), label_txt.strip(), size=12.5, pinned=True)
+        m_c = re.match(r"^\\coordinate\s*(?:\[[^\]]*\])?\s*\(([^)]+)\)\s*at\s*\(", stmt)
+        if m_c:
+            coord, _ = _read_balanced(stmt, m_c.end() - 1, "(", ")")
+            definitions.append((m_c[1].strip(), coord, "", "", False))
+        elif stmt.startswith(r"\node"):
+            opts, name, coord, label = "", "", "", ""
+            pos = skip_spaces(stmt, 5)
+            if pos < len(stmt) and stmt[pos] == "[":
+                opts, pos = _read_balanced(stmt, pos, "[", "]")
+                pos = skip_spaces(stmt, pos)
+            if pos < len(stmt) and stmt[pos] == "(":
+                name, pos = _read_balanced(stmt, pos, "(", ")")
+                pos = skip_spaces(stmt, pos)
+            at = re.match(r"at\s*\(", stmt[pos:])
+            if at:
+                coord, pos = _read_balanced(stmt, pos + at.end() - 1, "(", ")")
+                pos = skip_spaces(stmt, pos)
+            elif not re.search(r"(?:^|,)\s*(?:at|above|below|left|right|above left|above right|below left|below right)\s*=", opts):
+                coord = "0,0"
+            if pos < len(stmt) and stmt[pos] == "{":
+                label, _ = _read_balanced(stmt, pos, "{", "}")
+            if coord:
+                definitions.append((name.strip(), coord, opts, label, True))
+            else:
+                sch.notes.append(f"موقعیت گره در TikZ پشتیبانی نمی‌شود: {stmt[:100]}")
+
+    # A standalone coordinate or node can refer to a definition later in the input.
+    pending = definitions
+    while pending:
+        unresolved = []
+        for name, coord, opts, label, is_node in pending:
+            point = resolve_coord(coord, (0.0, 0.0))
+            if point is None:
+                unresolved.append((name, coord, opts, label, is_node))
+            elif is_node:
+                place_node(point, opts, name, label)
+            else:
+                register_point(name, point)
+        if len(unresolved) == len(pending):
+            sch.notes.extend(f"مختصات گرهٔ «{name or coord}» در TikZ حل نشد: ({coord})"
+                             for name, coord, _, _, _ in unresolved)
+            break
+        pending = unresolved
 
     # ---- پاس دوم: پردازش دستورات `\draw`، `\path` و `\brace` ----
     for stmt in statements:
@@ -3062,11 +3294,15 @@ def parse_circuitikz(code: str) -> Schematic:
                     if p1 and p2:
                         b_svg, b_lbl = _draw_curly_brace(p1, p2, lbl_b.strip())
                         sch.extra_svg.extend(b_svg)
+                        sch.extra_bounds.append((min(p1[0], p2[0]) - 14, min(p1[1], p2[1]) - 14,
+                                                 max(p1[0], p2[0]) + 14, max(p1[1], p2[1]) + 14))
                         if b_lbl:
                             sch.labels.append(b_lbl)
             continue
 
-        if not (s.startswith(r"\draw") or s.startswith(r"\path")):
+        if not re.match(r"^\\(?:draw|path)\b", s):
+            if not re.match(r"^\\(?:node|coordinate)\b", s):
+                sch.notes.append(f"دستور پشتیبانی‌نشده در رندر داخلی TikZ: {s[:100]}")
             continue
 
         pos = 5
@@ -3076,9 +3312,11 @@ def parse_circuitikz(code: str) -> Schematic:
         draw_opts = ""
         if pos < n and s[pos] == "[":
             draw_opts, pos = _read_balanced(s, pos, "[", "]")
-        style = _parse_draw_style(draw_opts)
+        style = _parse_draw_style(", ".join((begin_opts, expand_node_opts(draw_opts))))
+        visible_path = s.startswith(r"\draw") or bool(re.search(r"(?:^|,)\s*draw\s*(?:=|,|$)", draw_opts))
 
         cur: Optional[Pt] = None
+        relative_base: Optional[Pt] = None
         start_pt: Optional[Pt] = None
         mode: Optional[str] = None          # 'wire' | '|-' | '-|' | 'to' | 'rect'
         to_spec: str = ""
@@ -3104,13 +3342,15 @@ def parse_circuitikz(code: str) -> Schematic:
 
             if pos < n and s[pos] == "(":
                 c_inner, pos = _read_balanced(s, pos, "(", ")")
-                p = resolve_coord(c_inner, cur or (0.0, 0.0), rel_mode)
+                p = resolve_coord(c_inner, relative_base or (0.0, 0.0), rel_mode)
                 if p is None:
+                    sch.notes.append(f"مختصات «({c_inner})» در مسیر TikZ حل نشد")
+                    cur = start_pt = relative_base = None
                     mode, to_spec = None, ""
                     pending_edge_nodes.clear()
                     continue
 
-                if cur is not None and mode is not None:
+                if cur is not None and mode is not None and visible_path:
                     if mode == "rect":
                         rx0, ry0 = min(cur[0], p[0]), min(cur[1], p[1])
                         rw, rh = abs(p[0] - cur[0]), abs(p[1] - cur[1])
@@ -3123,66 +3363,61 @@ def parse_circuitikz(code: str) -> Schematic:
                             rx=6.0 if "rounded" in draw_opts.lower() else 2.0,
                         )
                         sch.blocks.append(bx)
-                    elif mode == "wire":
-                        w_obj = Wire(
-                            [cur, p],
-                            dashed=style["dashed"],
-                            color=style["color"],
-                            sw=style["sw"],
-                            no_junction=bool(style["arrow_end"] or style["arrow_start"]),
-                        )
-                        sch.wires.append(w_obj)
-                        drawn_wires_in_stmt.append(w_obj)
-                        for eo, elbl in pending_edge_nodes:
-                            place_edge_label(cur, p, eo, elbl)
-                    elif mode in ("|-", "-|"):
-                        mid = (cur[0], p[1]) if mode == "|-" else (p[0], cur[1])
-                        w_obj = Wire(
-                            [cur, mid, p],
-                            dashed=style["dashed"],
-                            color=style["color"],
-                            sw=style["sw"],
-                            no_junction=bool(style["arrow_end"] or style["arrow_start"]),
-                        )
-                        sch.wires.append(w_obj)
-                        drawn_wires_in_stmt.append(w_obj)
-                        for eo, elbl in pending_edge_nodes:
-                            # اگر pos < 0.5 روی بازوی اول وگرنه روی بازوی دوم قرار می‌گیرد
-                            m_p = re.search(r"pos\s*=\s*([0-9.]+)", eo.lower())
-                            pv = float(m_p.group(1)) if m_p else 0.5
-                            if pv <= 0.5:
-                                place_edge_label(cur, mid, re.sub(r"pos\s*=\s*[0-9.]+", f"pos={pv * 2:.2f}", eo), elbl)
+                    elif mode in ("wire", "|-", "-|"):
+                        pts = [cur, p]
+                        if mode != "wire":
+                            mid = (cur[0], p[1]) if mode == "|-" else (p[0], cur[1])
+                            pts.insert(1, mid)
+                        old_count = len(sch.wires)
+                        sch.add_wire(pts, dashed=style["dashed"], color=style["color"], sw=style["sw"],
+                                     no_junction=style["arrow_end"] or style["arrow_start"])
+                        drawn_wires_in_stmt.extend(sch.wires[old_count:])
+                        for eo, label in pending_edge_nodes:
+                            if len(pts) == 2:
+                                place_edge_label(cur, p, eo, label)
                             else:
-                                place_edge_label(mid, p, re.sub(r"pos\s*=\s*[0-9.]+", f"pos={(pv - 0.5) * 2:.2f}", eo), elbl)
+                                m_pos = re.search(r"\bpos\s*=\s*(\d*\.?\d+)", eo, re.I)
+                                frac = float(m_pos[1]) if m_pos else 0.5
+                                opts = re.sub(r"\bpos\s*=\s*\d*\.?\d+", "", eo, flags=re.I)
+                                if frac <= 0.5:
+                                    place_edge_label(cur, mid, f"{opts}, pos={2 * frac:.3f}", label)
+                                else:
+                                    place_edge_label(mid, p, f"{opts}, pos={2 * frac - 1:.3f}", label)
                     elif mode == "to":
                         tinfo = _parse_to_spec(to_spec)
                         seg_dash = style["dashed"] or tinfo["dashed"]
-                        if tinfo["is_multi"]:
-                            mid_pt = ((cur[0] + p[0]) / 2.0, (cur[1] + p[1]) / 2.0)
-                            c = add_multi(sch, tinfo["kind"], mid_pt, label=tinfo["label"])
-                            pa = min(c.pins.values(), key=lambda q: math.hypot(q[0] - cur[0], q[1] - cur[1]))
-                            pb = min(c.pins.values(), key=lambda q: math.hypot(q[0] - p[0], q[1] - p[1]))
-                            sch.add_wire([cur, pa], dashed=seg_dash, color=style["color"], sw=style["sw"])
-                            sch.add_wire([pb, p], dashed=seg_dash, color=style["color"], sw=style["sw"])
-                        else:
-                            add_two_pin(
-                                sch,
-                                tinfo["kind"],
-                                cur,
-                                p,
-                                label=tinfo["label"],
-                                label_side=tinfo["label_side"],
-                                dashed=seg_dash,
-                                invert=tinfo["invert"],
-                                mirror=tinfo["mirror"],
-                                v_label=tinfo["v_label"],
-                                v_side=tinfo["v_side"],
-                                v_invert=tinfo["v_invert"],
-                                i_label=tinfo["i_label"],
-                                i_side=tinfo["i_side"],
-                                i_invert=tinfo["i_invert"],
-                                i_pos=tinfo["i_pos"],
+                        kind = tinfo["kind"]
+                        if not kind or tinfo["is_multi"]:
+                            sch.notes.append(f"قطعهٔ «{to_spec}» برای اتصال to[...] پشتیبانی نمی‌شود")
+                            cur = p
+                            if rel_mode != 1:
+                                relative_base = p
+                            mode, to_spec = None, ""
+                            pending_edge_nodes.clear()
+                            continue
+                        if kind == "WIRE":
+                            local = _parse_draw_style(to_spec)
+                            wire_style = _parse_draw_style(", ".join((begin_opts, draw_opts, to_spec)))
+                            old_count = len(sch.wires)
+                            sch.add_wire(
+                                [cur, p], dashed=seg_dash, color=wire_style["color"], sw=wire_style["sw"],
+                                arrow_start=local["arrow_start"], arrow_end=local["arrow_end"],
+                                no_junction=wire_style["arrow_end"] or wire_style["arrow_start"],
                             )
+                            drawn_wires_in_stmt.extend(sch.wires[old_count:])
+                        if kind != "WIRE" or any(tinfo[key] for key in ("label", "value", "name", "v_label", "i_label")):
+                            component = add_two_pin(
+                                sch, kind, cur, p, cid=tinfo["name"], label=tinfo["label"], value=tinfo["value"],
+                                label_side=tinfo["label_side"], dashed=seg_dash, invert=tinfo["invert"],
+                                mirror=tinfo["mirror"], v_label=tinfo["v_label"], v_side=tinfo["v_side"],
+                                v_invert=tinfo["v_invert"], i_label=tinfo["i_label"], i_side=tinfo["i_side"],
+                                i_invert=tinfo["i_invert"], i_pos=tinfo["i_pos"], draw_wire=False,
+                            )
+                            if component.cid:
+                                register_point(component.cid, ((cur[0] + p[0]) / 2, (cur[1] + p[1]) / 2))
+                                comps_by_id[component.cid] = component
+                        for eo, label in pending_edge_nodes:
+                            place_edge_label(cur, p, eo, label)
                         if tinfo["start_dot"] and cur not in sch.dots:
                             sch.dots.append(cur)
                         if tinfo["end_dot"] and p not in sch.dots:
@@ -3191,13 +3426,13 @@ def parse_circuitikz(code: str) -> Schematic:
                             sch.open_dots.append(cur)
                         if tinfo["end_open"] and p not in sch.open_dots:
                             sch.open_dots.append(p)
-                    mode, to_spec = None, ""
-                    pending_edge_nodes.clear()
-
-                if start_pt is None:
+                elif start_pt is None or mode is None:
                     start_pt = p
-                if rel_mode != 1 or cur is None:
-                    cur = p
+                mode, to_spec = None, ""
+                pending_edge_nodes.clear()
+                if rel_mode != 1 or relative_base is None:
+                    relative_base = p
+                cur = p
                 continue
 
             # ۲. اتصال‌دهنده‌ها: -- ، |- ، -| ، to[...] ، rectangle ، cycle
@@ -3209,7 +3444,7 @@ def parse_circuitikz(code: str) -> Schematic:
                 mode = s[pos : pos + 2]
                 pos += 2
                 continue
-            if re.match(r"to(?![A-Za-z0-9_])", s[pos:]):
+            if _CT_TO.match(s, pos):
                 pos += 2
                 while pos < n and s[pos].isspace():
                     pos += 1
@@ -3218,22 +3453,26 @@ def parse_circuitikz(code: str) -> Schematic:
                     to_spec, pos = _read_balanced(s, pos, "[", "]")
                 mode = "to"
                 continue
-            if re.match(r"rectangle(?![A-Za-z0-9_])", s[pos:], re.I):
+            if _CT_RECT.match(s, pos):
                 mode = "rect"
                 pos += 9
                 continue
-            if re.match(r"cycle(?![A-Za-z0-9_])", s[pos:], re.I):
+            if _CT_CYCLE.match(s, pos):
                 pos += 5
-                if cur is not None and start_pt is not None and mode is not None:
-                    w_obj = Wire([cur, start_pt], dashed=style["dashed"], color=style["color"], sw=style["sw"])
-                    sch.wires.append(w_obj)
-                    drawn_wires_in_stmt.append(w_obj)
-                    cur = start_pt
+                if cur is not None and start_pt is not None and mode is not None and visible_path:
+                    pts = [cur, start_pt]
+                    if mode in ("|-", "-|"):
+                        pts.insert(1, (cur[0], start_pt[1]) if mode == "|-" else (start_pt[0], cur[1]))
+                    old_count = len(sch.wires)
+                    sch.add_wire(pts, dashed=style["dashed"], color=style["color"], sw=style["sw"],
+                                 no_junction=style["arrow_end"] or style["arrow_start"])
+                    drawn_wires_in_stmt.extend(sch.wires[old_count:])
+                    cur = relative_base = start_pt
                     mode = None
                 continue
 
             # ۳. گرهٔ میانی `node[opts] (nm) {text}`
-            if re.match(r"\\?node(?![A-Za-z0-9_])", s[pos:]):
+            if _CT_NODE.match(s, pos):
                 pos += 5 if s[pos] == "\\" else 4
                 n_opts, n_id, n_lbl = "", "", ""
                 while pos < n:
@@ -3250,45 +3489,44 @@ def parse_circuitikz(code: str) -> Schematic:
                     else:
                         break
 
-                if mode in ("wire", "|-", "-|"):
-                    # برچسب متصل به خطِ در حال رسم (مثل `-- node[above] {ورودی} (x,y)`)
+                if mode in ("wire", "|-", "-|", "to"):
                     pending_edge_nodes.append((n_opts, n_lbl))
                 elif cur is not None:
-                    low_o = expand_node_opts(n_opts).lower()
-                    kind, is_multi = _ct_kind(n_opts)
-                    if "ground" in low_o or re.search(r"\bgnd\b", low_o):
-                        sch.grounds.append(cur)
-                    elif is_multi:
-                        if not n_id or n_id not in created_cids:
-                            mr = re.search(r"rotate\s*=\s*(-?\d+(?:\.\d+)?)", low_o)
-                            rot = float(mr.group(1)) if mr else 0.0
-                            c = add_multi(sch, kind, cur, rot=rot, cid=n_id, label=n_lbl or n_id)
-                            if n_id:
-                                comps_by_id[n_id] = c
-                                named_pts[n_id] = _inv_u(cur)
-                                created_cids.add(n_id)
-                    elif is_box_node_opts(n_opts):
-                        if not n_id or n_id not in created_cids:
-                            make_block_node(n_id, cur, n_opts, n_lbl)
-                    elif n_lbl.strip():
-                        oy = 18.0 if "below" in low_o else (-14.0 if "above" in low_o else -10.0)
-                        ox = 12.0 if "right" in low_o else (-12.0 if "left" in low_o else 0.0)
-                        anc = "start" if "right" in low_o else ("end" if "left" in low_o else "middle")
-                        sch.add_label((cur[0] + ox, cur[1] + oy), n_lbl.strip(), size=12.0, anchor=anc, pinned=True)
+                    place_node(cur, n_opts, n_id, n_lbl)
                 continue
 
             # ۴. مختصات نام‌دار میانی `coordinate (nm)`
-            if re.match(r"coordinate(?![A-Za-z0-9_])", s[pos:]):
+            if _CT_COORDINATE.match(s, pos):
                 pos += 10
                 while pos < n and s[pos].isspace():
                     pos += 1
                 if pos < n and s[pos] == "(":
                     cname, pos = _read_balanced(s, pos, "(", ")")
-                    if cname.strip() and cur is not None:
-                        named_pts[cname.strip()] = _inv_u(cur)
+                    if cur is not None:
+                        register_point(cname.strip(), cur)
                 continue
 
-            pos += 1
+            if _CT_CIRCLE.match(s, pos) and cur is not None:
+                pos = skip_spaces(s, pos + 6)
+                radius, end = ("", pos)
+                if pos < n and s[pos] == "(":
+                    radius, end = _read_balanced(s, pos, "(", ")")
+                elif pos < n and s[pos] == "[":
+                    opts, end = _read_balanced(s, pos, "[", "]")
+                    m_rad = re.fullmatch(r"\s*radius\s*=\s*(.+)", opts, re.I)
+                    radius = m_rad[1] if m_rad else ""
+                rad = _unit_to_px(radius) * scale
+                if rad > 0 and math.isfinite(rad):
+                    if visible_path:
+                        shape = Svg(10, 10)
+                        shape.circle(*cur, rad, stroke=style["color"], sw=style["sw"],
+                                     dash="5,4" if style["dashed"] else None)
+                        sch.extra_svg.extend(shape.body)
+                        sch.extra_bounds.append((cur[0] - rad, cur[1] - rad, cur[0] + rad, cur[1] + rad))
+                    pos = end
+                    continue
+            sch.notes.append(f"بخش پشتیبانی‌نشده در مسیر TikZ: {s[pos:pos + 100]}")
+            break
 
         # اعمال پیکان‌های `\draw[->]` / `\draw[<-]` / `\draw[<->]` روی ابتدا و انتهای مسیر
         if drawn_wires_in_stmt:
@@ -3297,19 +3535,78 @@ def parse_circuitikz(code: str) -> Schematic:
             if style["arrow_end"]:
                 drawn_wires_in_stmt[-1].arrow_end = True
 
-    if not sch.comps and not sch.blocks and not sch.wires and not sch.extra_svg:
-        raise CircuitError("هیچ دستور \\draw/\\node قابل‌تجزیه‌ای در کد circuitikz/tikz یافت نشد")
+    if not any((sch.comps, sch.blocks, sch.wires, sch.extra_svg, sch.labels, sch.grounds, sch.dots, sch.open_dots)):
+        detail = f" ({sch.notes[0]})" if sch.notes else ""
+        raise CircuitError("هیچ بخش قابل‌رسمی در کد circuitikz/tikz یافت نشد" + detail)
     return sch
 
 
 # ----------------------------------------------------------------------------
 # ۱۳. موتور اختصاصی بلوک‌دیاگرام سیستمی، کنترلی و دیجیتال (blockdiag)
 # ----------------------------------------------------------------------------
+_JSON_STRING = r'"(?:[^"\\\\]|\\\\.)*"'
+_JSON_COMMENT = re.compile(_JSON_STRING + r'|(?P<comment>//[^\r\n]*)')
+_JSON_TRAILING_COMMA = re.compile(_JSON_STRING + r'|(?P<comma>,)(?=\s*[}\]])')
+_NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
+
+
+def _number(value: Any, label: str, *, positive: bool = False) -> float:
+    try:
+        n = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise CircuitError(f"عدد نامعتبر برای «{label}»: {value}") from exc
+    if not math.isfinite(n) or (positive and n <= 0):
+        raise CircuitError(f"مقدار «{label}» باید عدد متناهی" + (" و مثبت باشد" if positive else " باشد"))
+    return n
+
+
 def _loads_tolerant_json(raw: str) -> Dict[str, Any]:
-    """خواندن انعطاف‌پذیر JSON (حذف کامنت‌های // و کامای اضافی انتهایی)."""
-    s = re.sub(r"//[^\n]*", "", raw or "")
-    s = re.sub(r",\s*([}\]])", r"\1", s)
-    return json.loads(s)
+    """Accept line comments and trailing commas outside string literals."""
+    s = _JSON_COMMENT.sub(lambda m: "" if m["comment"] is not None else m[0], raw)
+    s = _JSON_TRAILING_COMMA.sub(lambda m: "" if m["comma"] else m[0], s)
+    try:
+        data = json.loads(s)
+    except json.JSONDecodeError as exc:
+        raise CircuitError(f"JSON نامعتبر در خط {exc.lineno}، ستون {exc.colno}: {exc.msg}") from exc
+    if not isinstance(data, dict):
+        raise CircuitError("ورودی JSON باید یک شیء باشد")
+    return data
+
+
+def _records(spec: Dict[str, Any], key: str) -> List[Dict[str, Any]]:
+    data = spec.get(key)
+    if data is None:
+        return []
+    if not isinstance(data, list) or any(not isinstance(item, dict) for item in data):
+        raise CircuitError(f"«{key}» باید آرایه‌ای از اشیای JSON باشد")
+    return data
+
+
+def _numeric_pair(pair: Any, label: str) -> Pt:
+    if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+        raise CircuitError(f"«{label}» باید شامل دو مختصات باشد")
+    return _number(pair[0], label), _number(pair[1], label)
+
+
+_PORT_DIRECTIONS = {
+    "west": (-1, 0), "left": (-1, 0), "w": (-1, 0),
+    "east": (1, 0), "right": (1, 0), "e": (1, 0),
+    "north": (0, -1), "top": (0, -1), "n": (0, -1),
+    "south": (0, 1), "bottom": (0, 1), "s": (0, 1),
+}
+_PORT_RE = rf"[\w-]+(?:\.[A-Za-z]+)?(?::{_NUMBER})?"
+
+
+def _crosses_block(path: Sequence[Pt], blocks: Sequence[BlockBox]) -> bool:
+    for a, b in zip(path, path[1:]):
+        if a == b:
+            continue
+        x0, x1 = sorted((a[0], b[0]))
+        y0, y1 = sorted((a[1], b[1]))
+        if any(x0 < bx1 - 0.1 and x1 > bx0 + 0.1 and y0 < by1 - 0.1 and y1 > by0 + 0.1
+               for bx0, by0, bx1, by1 in (box.bbox for box in blocks)):
+            return True
+    return False
 
 
 def _route_block_connection(
@@ -3326,56 +3623,43 @@ def _route_block_connection(
     خروجی: (نقاط مسیر، نقطهٔ پیشنهادی برچسب، تراز برچسب start/end/middle).
     """
     r = (route or "auto").lower().strip()
-    if r == "direct" or (abs(p1[0] - p2[0]) < 1.5 and r == "auto") or (abs(p1[1] - p2[1]) < 1.5 and r == "auto"):
-        pts = [p1, p2]
-        mid = ((p1[0] + p2[0]) / 2.0, (p1[1] + p2[1]) / 2.0 - 10.0)
-        return pts, mid, "middle"
+    if r not in {"auto", "direct", "right", "left", "top", "bottom"}:
+        raise CircuitError(f"مسیر «{route}» در blockdiag معتبر نیست")
+    direct = [p1, p2]
+    aligned = abs(p1[0] - p2[0]) < 0.01 or abs(p1[1] - p2[1]) < 0.01
+    if r == "direct" or (r == "auto" and aligned and not _crosses_block(direct, blocks)):
+        return direct, ((p1[0] + p2[0]) / 2, (p1[1] + p2[1]) / 2 - 10), "middle"
 
-    all_x0 = min((b.x for b in blocks), default=min(p1[0], p2[0]))
-    all_x1 = max((b.x + b.w for b in blocks), default=max(p1[0], p2[0]))
-    all_y0 = min((b.y for b in blocks), default=min(p1[1], p2[1]))
-    all_y1 = max((b.y + b.h for b in blocks), default=max(p1[1], p2[1]))
+    left = min([p1[0], p2[0]] + [b.x for b in blocks]) - margin
+    right = max([p1[0], p2[0]] + [b.x + b.w for b in blocks]) + margin
+    top = min([p1[1], p2[1]] + [b.y for b in blocks]) - margin
+    bottom = max([p1[1], p2[1]] + [b.y + b.h for b in blocks]) + margin
+    dx1, dy1 = _PORT_DIRECTIONS.get(side1, (0, 0))
+    dx2, dy2 = _PORT_DIRECTIONS.get(side2, (0, 0))
+    stub = 14.0
+    a = (p1[0] + dx1 * stub, p1[1] + dy1 * stub)
+    b = (p2[0] + dx2 * stub, p2[1] + dy2 * stub)
+    mx, my = (a[0] + b[0]) / 2, (a[1] + b[1]) / 2
+    lane_paths = {
+        "right": ([(right, a[1]), (right, b[1])], (right + 12, my + 4), "start"),
+        "left": ([(left, a[1]), (left, b[1])], (left - 12, my + 4), "end"),
+        "top": ([(a[0], top), (b[0], top)], (mx, top - 12), "middle"),
+        "bottom": ([(a[0], bottom), (b[0], bottom)], (mx, bottom + 20), "middle"),
+    }
+    if r != "auto":
+        mid, label, anchor = lane_paths[r]
+        return [p1, a, *mid, b, p2], label, anchor
 
-    if r == "auto":
-        if side1 in ("east", "right", "e") and side2 in ("east", "right", "e"):
-            r = "right"
-        elif side1 in ("west", "left", "w") and side2 in ("west", "left", "w"):
-            r = "left"
-        elif side1 in ("north", "top", "n") and side2 in ("north", "top", "n"):
-            r = "top"
-        elif side1 in ("south", "bottom", "s") and side2 in ("south", "bottom", "s"):
-            r = "bottom"
-
-    if r == "right":
-        rx = max(p1[0], p2[0], all_x1) + margin
-        pts = [p1, (rx, p1[1]), (rx, p2[1]), p2]
-        return pts, (rx + 12.0, (p1[1] + p2[1]) / 2.0 + 4.0), "start"
-
-    if r == "left":
-        lx = min(p1[0], p2[0], all_x0) - margin
-        pts = [p1, (lx, p1[1]), (lx, p2[1]), p2]
-        return pts, (lx - 12.0, (p1[1] + p2[1]) / 2.0 + 4.0), "end"
-
-    if r == "top":
-        ty = min(p1[1], p2[1], all_y0) - margin
-        pts = [p1, (p1[0], ty), (p2[0], ty), p2]
-        return pts, ((p1[0] + p2[0]) / 2.0, ty - 12.0), "middle"
-
-    if r == "bottom":
-        by = max(p1[1], p2[1], all_y1) + margin
-        pts = [p1, (p1[0], by), (p2[0], by), p2]
-        return pts, ((p1[0] + p2[0]) / 2.0, by + 20.0), "middle"
-
-    # حالت پیش‌فرض L یا Z
-    if side1 in ("east", "right", "e", "west", "left", "w") and side2 in ("north", "top", "n", "south", "bottom", "s"):
-        pts = [p1, (p2[0], p1[1]), p2]
-        return pts, ((p1[0] + p2[0]) / 2.0, p1[1] - 12.0), "middle"
-    if side1 in ("north", "top", "n", "south", "bottom", "s") and side2 in ("east", "right", "e", "west", "left", "w"):
-        pts = [p1, (p1[0], p2[1]), p2]
-        return pts, (p1[0] + 10.0, (p1[1] + p2[1]) / 2.0), "start"
-    mx = (p1[0] + p2[0]) / 2.0
-    pts = [p1, (mx, p1[1]), (mx, p2[1]), p2]
-    return pts, (mx, (p1[1] + p2[1]) / 2.0 - 10.0), "middle"
+    paths = [
+        ([(b[0], a[1])], (mx, a[1] - 12), "middle"),
+        ([(a[0], b[1])], (mx, b[1] - 12), "middle"),
+        ([(mx, a[1]), (mx, b[1])], (mx, my - 10), "middle"),
+        ([(a[0], my), (b[0], my)], (mx, my - 10), "middle"),
+        *lane_paths.values(),
+    ]
+    full_paths = [([p1, a, *mid, b, p2], label, anchor) for mid, label, anchor in paths]
+    valid = [item for item in full_paths if not _crosses_block(item[0], blocks)]
+    return min(valid, key=lambda item: sum(math.dist(x, y) for x, y in zip(item[0], item[0][1:]))) if valid else full_paths[0]
 
 
 def parse_blockdiag(code: str) -> Schematic:
@@ -3399,30 +3683,49 @@ def parse_blockdiag(code: str) -> Schematic:
     grid_x, grid_y = 220.0, 90.0
 
     def resolve_port(ref: str, default_side: str = "east") -> Tuple[Pt, str]:
-        parts = ref.strip().split(":")
-        base = parts[0].strip()
-        off = float(parts[1]) if len(parts) > 1 and re.fullmatch(r"[+-]?\d*\.?\d+", parts[1].strip()) else 0.0
-        if "." in base:
-            nid, side = base.split(".", 1)
-            nid, side = nid.strip(), side.strip().lower()
-        else:
-            nid, side = base, default_side
+        if not re.fullmatch(_PORT_RE, ref.strip()):
+            raise CircuitError(f"مرجع پورت «{ref}» در blockdiag نامعتبر است")
+        base, _, offset = ref.strip().partition(":")
+        nid, _, side = base.partition(".")
+        side = side.lower() or default_side
+        if side not in _PORT_DIRECTIONS and side != "center":
+            raise CircuitError(f"جهت پورت «{side}» در blockdiag نامعتبر است")
+        off = _number(offset, ref) if offset else 0.0
+        if not -0.5 <= off <= 0.5:
+            raise CircuitError(f"جابه‌جایی پورت «{ref}» باید بین -۰٫۵ و ۰٫۵ باشد")
         if nid in blocks:
             return blocks[nid].anchor(side, off), side
         if nid in sums:
-            pt = sums[nid].pins.get(side) or sums[nid].pins.get(side[0].upper()) or sums[nid].pins["W"]
-            return pt, side
+            dx, dy = _PORT_DIRECTIONS.get(side, (0, 0))
+            pins = sums[nid].pins
+            pin = {(-1, 0): "W", (1, 0): "E", (0, -1): "N", (0, 1): "S"}.get((dx, dy))
+            if off:
+                raise CircuitError("جابجایی روی پورت گرهٔ جمع تعریف نشده است")
+            center = ((pins["E"][0] + pins["W"][0]) / 2, pins["E"][1])
+            return (pins[pin] if pin else center), side
         raise CircuitError(f"بلوک یا گره «{nid}» در blockdiag تعریف نشده است")
+
+    def check_id(cid: str) -> None:
+        if not re.fullmatch(r"[\w-]+", cid):
+            raise CircuitError(f"شناسهٔ «{cid}» در blockdiag نامعتبر است")
+        if cid in blocks or cid in sums:
+            raise CircuitError(f"شناسهٔ «{cid}» در blockdiag تکراری است")
+
+    def connect(src, dst, label="", route="auto", dashed=False, bus=""):
+        p1, s1 = resolve_port(src, "east")
+        p2, s2 = resolve_port(dst, "west")
+        if p1 == p2:
+            raise CircuitError(f"پورت‌های «{src}» و «{dst}» مختصات یکسان دارند")
+        pts, lpt, lanc = _route_block_connection(p1, s1, p2, s2, sch.blocks, route=route)
+        if route == "auto" and _crosses_block(pts, sch.blocks):
+            sch.notes.append(f"مسیر آزاد بین «{src}» و «{dst}» پیدا نشد")
+        sch.add_wire(pts, arrow_end=True, dashed=dashed, bus_width=bus, no_junction=True)
+        if label:
+            sch.add_label(lpt, label, size=11.5, anchor=lanc, bg="#ffffff", pinned=True)
 
     def add_external_stub(port_ref: str, label: str, incoming: bool, default_side: str, stub_len: float = 82.0, bus: str = ""):
         pt, side = resolve_port(port_ref, default_side=default_side)
-        dirs = {
-            "west": (-1.0, 0.0), "left": (-1.0, 0.0), "w": (-1.0, 0.0),
-            "east": (1.0, 0.0), "right": (1.0, 0.0), "e": (1.0, 0.0),
-            "north": (0.0, -1.0), "top": (0.0, -1.0), "n": (0.0, -1.0),
-            "south": (0.0, 1.0), "bottom": (0.0, 1.0), "s": (0.0, 1.0),
-        }
-        dx, dy = dirs.get(side, (-1.0, 0.0) if incoming else (1.0, 0.0))
+        dx, dy = _PORT_DIRECTIONS.get(side, (-1, 0) if incoming else (1, 0))
         outer = (pt[0] + dx * stub_len, pt[1] + dy * stub_len)
         if incoming:
             sch.add_wire([outer, pt], arrow_end=True, bus_width=bus, no_junction=True)
@@ -3437,47 +3740,54 @@ def parse_blockdiag(code: str) -> Schematic:
                 oy = -10.0 if dy < 0 else 20.0
                 sch.add_label((outer[0], outer[1] + oy), label, size=12.5, anchor="middle", pinned=True)
 
+    def grid_position(meta: str, default: Pt) -> Pt:
+        match = re.search(rf"\bat\s*\(\s*({_NUMBER})\s*,\s*({_NUMBER})\s*\)", meta, re.I)
+        if match:
+            return _number(match[1], "x") * grid_x, -_number(match[2], "y") * grid_y
+        if re.search(r"\bat\b", meta, re.I):
+            raise CircuitError("مختصات at در blockdiag نامعتبر است")
+        return default
+
     # ---- حالت JSON ----
     if raw.startswith("{"):
         spec = _loads_tolerant_json(raw)
         sch.title = str(spec.get("title", ""))
-        for b in (spec.get("boxes") or spec.get("blocks") or []):
-            cid = str(b["id"])
+        for b in (_records(spec, "boxes") or _records(spec, "blocks")):
+            cid = str(b.get("id", ""))
+            check_id(cid)
             txt = str(b.get("text") or b.get("label") or cid)
             est_w, est_h = _estimate_label_size(txt, 13.0)
-            bw = float(b.get("w") or max(est_w + 38.0, 150.0))
-            bh = float(b.get("h") or max(est_h + 24.0, 62.0))
-            at = b.get("at") or [0.0, 0.0]
-            cx, cy = float(at[0]) * grid_x, -float(at[1]) * grid_y
+            bw = _number(b.get("w", max(est_w + 38.0, 150.0)), f"{cid}.w", positive=True)
+            bh = _number(b.get("h", max(est_h + 24.0, 62.0)), f"{cid}.h", positive=True)
+            x, y = _numeric_pair(b.get("at", [0.0, 0.0]), f"{cid}.at")
+            cx, cy = x * grid_x, -y * grid_y
             fill, stroke = _parse_box_theme(str(b.get("color", "blue")))
             bx = BlockBox(cid=cid, x=cx - bw / 2.0, y=cy - bh / 2.0, w=bw, h=bh, text=txt, fill=fill, stroke=stroke)
             sch.blocks.append(bx)
             blocks[cid] = bx
-        for sm in (spec.get("sums") or []):
-            cid = str(sm["id"])
-            at = sm.get("at") or [0.0, 0.0]
-            c = add_multi(sch, "SUM", (float(at[0]) * grid_x, -float(at[1]) * grid_y), cid=cid)
+        for sm in _records(spec, "sums"):
+            cid = str(sm.get("id", ""))
+            check_id(cid)
+            x, y = _numeric_pair(sm.get("at", [0.0, 0.0]), f"{cid}.at")
+            c = add_multi(sch, "SUM", (x * grid_x, -y * grid_y), cid=cid)
             sums[cid] = c
-        for inp in (spec.get("inputs") or []):
-            add_external_stub(str(inp["to"]), str(inp.get("label", "")), True, "west", bus=str(inp.get("bus", "")))
-        for outp in (spec.get("outputs") or []):
-            add_external_stub(str(outp["from"]), str(outp.get("label", "")), False, "east", bus=str(outp.get("bus", "")))
-        for clk in (spec.get("clocks") or []):
-            add_external_stub(str(clk["to"]), str(clk.get("label", "Clock")), True, "south", stub_len=56.0)
-        for cn in (spec.get("connections") or []):
-            p1, s1 = resolve_port(str(cn["from"]), "east")
-            p2, s2 = resolve_port(str(cn["to"]), "west")
-            pts, lpt, lanc = _route_block_connection(p1, s1, p2, s2, sch.blocks, route=str(cn.get("route", "auto")))
-            sch.add_wire(pts, arrow_end=True, dashed=bool(cn.get("dashed", False)), bus_width=str(cn.get("bus", "")), no_junction=True)
-            if cn.get("label"):
-                sch.add_label(lpt, str(cn["label"]), size=11.5, anchor=lanc, bg="#ffffff", pinned=True)
+        for inp in _records(spec, "inputs"):
+            add_external_stub(str(inp.get("to", "")), str(inp.get("label", "")), True, "west", bus=str(inp.get("bus", "")))
+        for outp in _records(spec, "outputs"):
+            add_external_stub(str(outp.get("from", "")), str(outp.get("label", "")), False, "east", bus=str(outp.get("bus", "")))
+        for clk in _records(spec, "clocks"):
+            add_external_stub(str(clk.get("to", "")), str(clk.get("label", "Clock")), True, "south", stub_len=56.0)
+        for cn in _records(spec, "connections"):
+            connect(str(cn.get("from", "")), str(cn.get("to", "")), str(cn.get("label") or ""),
+                    str(cn.get("route", "auto")), bool(cn.get("dashed", False)), str(cn.get("bus") or ""))
         if not sch.blocks and not sums:
             raise CircuitError("بلوک blockdiag هیچ جعبه‌ای ندارد")
         return sch
 
     # ---- حالت DSL متنی ساده ----
     auto_row = 0.0
-    for raw_ln in raw.splitlines():
+    connection_lines = []
+    for line_no, raw_ln in enumerate(raw.splitlines(), 1):
         s = raw_ln.strip()
         if not s or s.startswith("#") or s.startswith("//"):
             continue
@@ -3490,20 +3800,18 @@ def parse_blockdiag(code: str) -> Schematic:
         m_box = re.match(r"^box\s+([A-Za-z_][A-Za-z0-9_-]*)(.*?)\s*:\s*(.+)$", s, re.I)
         if m_box:
             cid, meta, txt = m_box.group(1).strip(), m_box.group(2), m_box.group(3).strip()
+            check_id(cid)
             est_w, est_h = _estimate_label_size(txt, 13.0)
             bw = max(est_w + 40.0, 170.0)
             bh = max(est_h + 24.0, 62.0)
-            m_w = re.search(r"\bw\s*=\s*([0-9.]+)", meta, re.I)
-            m_h = re.search(r"\bh\s*=\s*([0-9.]+)", meta, re.I)
+            m_w = re.search(r"\bw\s*=\s*(\S+)", meta, re.I)
+            m_h = re.search(r"\bh\s*=\s*(\S+)", meta, re.I)
             if m_w:
-                bw = float(m_w.group(1))
+                bw = _number(m_w[1], f"{cid}.w", positive=True)
             if m_h:
-                bh = float(m_h.group(1))
-            m_at = re.search(r"at\s*\(\s*([+-]?\d*\.?\d+)\s*,\s*([+-]?\d*\.?\d+)\s*\)", meta, re.I)
-            if m_at:
-                cx, cy = float(m_at.group(1)) * grid_x, -float(m_at.group(2)) * grid_y
-            else:
-                cx, cy = 0.0, auto_row * 130.0
+                bh = _number(m_h[1], f"{cid}.h", positive=True)
+            cx, cy = grid_position(meta, (0.0, auto_row * 130.0))
+            if not re.search(r"\bat\b", meta, re.I):
                 auto_row += 1.0
             fill, stroke = _parse_box_theme(meta, default="blue")
             bx = BlockBox(cid=cid, x=cx - bw / 2.0, y=cy - bh / 2.0, w=bw, h=bh, text=txt, fill=fill, stroke=stroke)
@@ -3515,11 +3823,14 @@ def parse_blockdiag(code: str) -> Schematic:
         m_sum = re.match(r"^sum\s+([A-Za-z_][A-Za-z0-9_-]*)(.*)$", s, re.I)
         if m_sum:
             cid, meta = m_sum.group(1).strip(), m_sum.group(2)
-            m_at = re.search(r"at\s*\(\s*([+-]?\d*\.?\d+)\s*,\s*([+-]?\d*\.?\d+)\s*\)", meta, re.I)
-            cx, cy = (float(m_at.group(1)) * grid_x, -float(m_at.group(2)) * grid_y) if m_at else (0.0, 0.0)
+            check_id(cid)
+            cx, cy = grid_position(meta, (0.0, 0.0))
             sums[cid] = add_multi(sch, "SUM", (cx, cy), cid=cid)
             continue
 
+        connection_lines.append((line_no, s))
+
+    for line_no, s in connection_lines:
         # in <label> -> <target> [bus=...]
         m_in = re.match(r"^in(?:put)?\s+(.+?)\s*->\s*([^\s\[]+)(.*)$", s, re.I)
         if m_in:
@@ -3541,7 +3852,7 @@ def parse_blockdiag(code: str) -> Schematic:
             continue
 
         # [connect] <src> -> <dst> [: label] [route=..., bus=..., dashed]
-        m_cn = re.match(r"^(?:connect\s+)?([^\s]+)\s*->\s*([^\s:\[]+)(.*)$", s, re.I)
+        m_cn = re.match(rf"^(?:connect\s+)?({_PORT_RE})\s*->\s*({_PORT_RE})(?=\s|[:\[]|$)(.*)$", s, re.I)
         if m_cn:
             src_ref, dst_ref, rest = m_cn.group(1), m_cn.group(2), m_cn.group(3).strip()
             opts_str = ""
@@ -3554,13 +3865,9 @@ def parse_blockdiag(code: str) -> Schematic:
             m_bus = re.search(r"bus\s*=\s*([A-Za-z0-9]+)", opts_str, re.I)
             route = m_rt.group(1).lower() if m_rt else "auto"
             dashed = "dashed" in opts_str.lower()
-            p1, s1 = resolve_port(src_ref, "east")
-            p2, s2 = resolve_port(dst_ref, "west")
-            pts, lpt, lanc = _route_block_connection(p1, s1, p2, s2, sch.blocks, route=route)
-            sch.add_wire(pts, arrow_end=True, dashed=dashed, bus_width=m_bus.group(1) if m_bus else "", no_junction=True)
-            if lbl:
-                sch.add_label(lpt, lbl, size=11.5, anchor=lanc, bg="#ffffff", pinned=True)
+            connect(src_ref, dst_ref, lbl, route, dashed, m_bus[1] if m_bus else "")
             continue
+        raise CircuitError(f"خط {line_no} blockdiag نامعتبر است: {s}")
 
     if not sch.blocks and not sums:
         raise CircuitError("بلوک blockdiag هیچ جعبه‌ای ندارد")
@@ -3594,7 +3901,10 @@ def _split_bus_token(tok: str) -> Tuple[str, str]:
     s = (tok or "").strip()
     m_sl = re.match(r"^(.+?)/([0-9]+)$", s)
     if m_sl:
-        return m_sl.group(1).strip(), m_sl.group(2).strip()
+        width = int(m_sl.group(2))
+        if width == 0:
+            raise CircuitError(f"عرض باس «{s}» باید بزرگ‌تر از صفر باشد")
+        return m_sl.group(1).strip(), str(width)
     m_br = re.match(r"^(.+?)\[\s*(\d+)\s*:\s*(\d+)\s*\]$", s)
     if m_br:
         hi, lo = int(m_br.group(2)), int(m_br.group(3))
@@ -3714,11 +4024,21 @@ def _route_logic_wire(
         بین ردیف‌ها یا بالای مدار عبور می‌کنند.
     """
     if is_feedback or sp[0] >= ep[0] - 8.0:
-        out_x = sp[0] + 22.0 + (fb_idx % 5) * 11.0
-        in_x = ep[0] - 24.0 - (fb_idx % 5) * 11.0
+        lead = (fb_idx % 5) * 11.0
         use_top = (sp[1] + ep[1]) / 2.0 < (global_y0 + global_y1) / 2.0 - 15.0
-        y_chan = (global_y0 - 34.0 - fb_idx * 16.0) if use_top else (global_y1 + 34.0 + fb_idx * 16.0)
-        return [sp, (out_x, sp[1]), (out_x, y_chan), (in_x, y_chan), (in_x, ep[1]), ep]
+        top = global_y0 - 34.0 - fb_idx * 16.0
+        bottom = global_y1 + 34.0 + fb_idx * 16.0
+        channels = (top, bottom) if use_top else (bottom, top)
+        first = None
+        for yc in channels:
+            for extra in (0, 32, 64):
+                out_x, in_x = sp[0] + 22 + lead + extra, ep[0] - 24 - lead - extra
+                path = [sp, (out_x, sp[1]), (out_x, yc), (in_x, yc), (in_x, ep[1]), ep]
+                if first is None:
+                    first = path
+                if not any(_seg_hits_any_bbox(a, b, bboxes, ignore_ids) for a, b in zip(path, path[1:]) if a != b):
+                    return path
+        return first or [sp, ep]
 
     if abs(sp[1] - ep[1]) < 1.5 and not _seg_hits_any_bbox(sp, ep, bboxes, ignore_ids):
         return [sp, ep]
@@ -3848,10 +4168,10 @@ def parse_logic(text: str) -> Schematic:
         return "sig", t
 
     parsed_stmts: List[Dict[str, Any]] = []
-    defined_sigs: Set[str] = set(inputs)
-    defined_cids: Set[str] = set()
+    signal_owner: Dict[str, int] = {}
+    component_index: Dict[str, int] = {}
 
-    for st in stmts:
+    for idx, st in enumerate(stmts):
         mfun = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\((.*)\)$", st["rhs"], re.S)
         if mfun:
             fname = mfun.group(1).upper()
@@ -3861,9 +4181,11 @@ def parse_logic(text: str) -> Schematic:
             raw_args = [st["rhs"].strip()]
         bindings = [split_arg_binding(a) for a in raw_args]
         cid = st["lhs"][0]
-        defined_cids.add(cid)
+        component_index[cid] = idx
         for o in st["lhs"]:
-            defined_sigs.add(o)
+            if o in signal_owner or o in inputs or tok_kind(o)[0] != "sig":
+                raise CircuitError(f"درایور تکراری یا نام رزروشده برای «{o}» در DSL منطقی")
+            signal_owner[o] = idx
         parsed_stmts.append({
             "fname": fname,
             "bindings": bindings,
@@ -3872,64 +4194,58 @@ def parse_logic(text: str) -> Schematic:
             "id": cid,
         })
 
-    for ps in parsed_stmts:
-        for _, base_tok, _ in ps["bindings"]:
-            k, v = tok_kind(base_tok)
-            if k == "sig" and v not in defined_sigs:
-                raise CircuitError(f"سیگنال تعریف‌نشده در DSL منطقی: «{v}»")
-            if k == "pin" and v[0] not in defined_cids:
-                raise CircuitError(f"بلوک تعریف‌نشده در DSL منطقی: «{v[0]}»")
+    def driver_index(token: str) -> Optional[int]:
+        kind, value = tok_kind(token)
+        if kind == "const":
+            return None
+        if kind == "pin":
+            if value[0] not in component_index:
+                raise CircuitError(f"بلوک تعریف‌نشده در DSL منطقی: «{value[0]}»")
+            return component_index[value[0]]
+        if value in inputs:
+            return None
+        if value not in signal_owner:
+            raise CircuitError(f"سیگنال تعریف‌نشده در DSL منطقی: «{token}»")
+        return signal_owner[value]
 
-    sig_rank: Dict[str, int] = {inp: 0 for inp in inputs}
+    for token in outputs:
+        driver_index(token)
+    dependencies: List[Set[int]] = []
+    followers: List[List[int]] = [[] for _ in parsed_stmts]
+    for idx, rec in enumerate(parsed_stmts):
+        deps = {owner for _, token, _ in rec["bindings"] if (owner := driver_index(token)) is not None}
+        dependencies.append(deps)
+        for owner in deps:
+            followers[owner].append(idx)
+
+    remaining = [len(d) for d in dependencies]
+    ready = [i for i, count in enumerate(remaining) if count == 0]
+    heapq.heapify(ready)
+    pending = set(range(len(parsed_stmts)))
+    ranks: Dict[int, int] = {}
     placed: Dict[str, Dict[str, Any]] = {}
     order: List[Dict[str, Any]] = []
-    pending = list(parsed_stmts)
-
-    def dep_rank(base_tok: str) -> Optional[int]:
-        k, v = tok_kind(base_tok)
-        if k == "const":
-            return 0
-        if k == "sig":
-            return sig_rank.get(v)
-        if k == "pin":
-            rec = placed.get(v[0])
-            return rec["rank"] if rec is not None else None
-        return 0
 
     while pending:
-        progressed = False
-        nxt: List[Dict[str, Any]] = []
-        for ps in pending:
-            ranks = [dep_rank(b[1]) for b in ps["bindings"]]
-            if all(r is not None for r in ranks):
-                r_val = max((r + 1 for r in ranks if r is not None), default=1)
-                rec = dict(ps)
-                rec["rank"] = max(1, r_val)
-                order.append(rec)
-                placed[rec["id"]] = rec
-                for o in rec["outs"]:
-                    sig_rank[o] = rec["rank"]
-                progressed = True
-            else:
-                nxt.append(ps)
-        pending = nxt
-
-        if not progressed and pending:
-            def _cycle_seed_key(ps: Dict[str, Any]) -> Tuple[int, int]:
-                is_seq = 0 if ps["fname"] in _SEQ_LOGIC_ICS else 1
-                known_cnt = sum(1 for b in ps["bindings"] if dep_rank(b[1]) is not None)
-                return (is_seq, -known_cnt)
-
-            best_idx = min(range(len(pending)), key=lambda idx: _cycle_seed_key(pending[idx]))
-            chosen = pending.pop(best_idx)
-            known_r = [dep_rank(b[1]) for b in chosen["bindings"] if dep_rank(b[1]) is not None]
-            r_val = max((r + 1 for r in known_r), default=1)
-            rec = dict(chosen)
-            rec["rank"] = max(1, r_val)
-            order.append(rec)
-            placed[rec["id"]] = rec
-            for o in rec["outs"]:
-                sig_rank[o] = rec["rank"]
+        if ready:
+            idx = heapq.heappop(ready)
+        else:
+            # Keep one feedback edge out of the rank calculation to place the loop.
+            idx = min(pending, key=lambda i: (
+                parsed_stmts[i]["fname"] not in _SEQ_LOGIC_ICS,
+                remaining[i], i,
+            ))
+        pending.remove(idx)
+        rec = parsed_stmts[idx]
+        rec["rank"] = 1 + max((ranks.get(i, 0) for i in dependencies[idx]), default=0)
+        ranks[idx] = rec["rank"]
+        order.append(rec)
+        placed[rec["id"]] = rec
+        for child in followers[idx]:
+            if child in pending:
+                remaining[child] -= 1
+                if remaining[child] == 0:
+                    heapq.heappush(ready, child)
 
     cols: Dict[int, List[Dict[str, Any]]] = {}
     for rec in order:
@@ -3945,54 +4261,78 @@ def parse_logic(text: str) -> Schematic:
                 else (r * X_STEP, (i - (len(lst) - 1) / 2.0) * Y_STEP)
             )
 
-    in_y = {name: (-95.0, (i - (len(inputs) - 1) / 2.0) * 68.0) for i, name in enumerate(inputs)}
-    all_r = max((rec["rank"] for rec in order), default=1)
-    out_y = {name: (all_r * X_STEP + 145.0, (i - (len(outputs) - 1) / 2.0) * 68.0) for i, name in enumerate(outputs)}
-
     sig_pt: Dict[str, Pt] = {}
     sig_owner_idx: Dict[str, int] = {}
     comp_bboxes: List[Tuple[float, float, float, float]] = []
+    input_targets: Dict[str, List[Tuple[Pt, int]]] = {name: [] for name in inputs}
 
     for rec_idx, rec in enumerate(order):
         fn = rec["fname"]
         bindings = rec["bindings"]
         nin = len(bindings)
         if fn in GATE_SHAPES:
-            c = add_multi(sch, fn, rec["pos"], cid=rec["id"], nin=max(nin, 1))
-            left_pins = [p for p in c.pins if p.startswith("in") and p != "in"] or ["in"]
+            if not nin:
+                raise CircuitError(f"گیت {fn} حداقل به یک ورودی نیاز دارد")
+            c = add_multi(sch, fn, rec["pos"], cid=rec["id"], nin=nin)
+            left_pins = [p for p in c.pins if p.startswith("in") and p != "in"]
+            if fn == "TRI":
+                left_pins.append("EN")
             right_pins = ["out"]
         elif fn in IC_DEFS:
             c = add_multi(sch, fn, rec["pos"], cid=rec["id"])
-            left_pins = list(IC_DEFS[fn][1]) + list(IC_DEFS[fn][3]) + list(IC_DEFS[fn][4])
-            right_pins = list(IC_DEFS[fn][2])
+            _, left, right, top, bottom = IC_DEFS[fn]
+            left_pins = left + top + ([] if fn == "COUNTER" else bottom)
+            right_pins = right + (bottom if fn == "COUNTER" else [])
         else:
-            p_left = [b[0] if b[0] else f"I{k + 1}" for k, b in enumerate(bindings)] or ["IN"]
+            named = {b[0].upper() for b in bindings if b[0]}
+            unnamed = iter(f"I{i}" for i in range(1, len(bindings) + len(named) + 1) if f"I{i}" not in named)
+            p_left = [b[0] or next(unnamed) for b in bindings] or ["IN"]
             p_right = list(rec["outs"])
             c = add_multi(sch, "IC", rec["pos"], cid=rec["id"], title=fn, pins_left=p_left, pins_right=p_right)
             left_pins = p_left
             right_pins = p_right
 
         rec["comp"] = c
+        rec["out_pins"] = {name.casefold(): c.pins[name] for name in right_pins}
         rec["comp_idx"] = rec_idx
         comp_bboxes.append(c.bbox)
 
-        pin_args: List[Tuple[str, str]] = []
-        used_pos = 0
-        for pin_ov, base_tok, _ in bindings:
-            if pin_ov and pin_ov in c.pins:
-                tp = pin_ov
-            elif pin_ov and pin_ov.upper() in c.pins:
-                tp = pin_ov.upper()
-            else:
-                tp = left_pins[used_pos] if used_pos < len(left_pins) else f"in{used_pos + 1}"
-                used_pos += 1
-            pin_args.append((tp, base_tok))
-        rec["pin_args"] = pin_args
+        # Reserve named pins before assigning remaining inputs positionally.
+        named_pins = {name.casefold(): name for name in left_pins}
+        if fn in GATE_SHAPES:
+            named_pins["in"] = "in1"
+        reserved: Set[str] = set()
+        for pin, _, _ in bindings:
+            if not pin:
+                continue
+            actual = named_pins.get(pin.casefold())
+            if actual is None:
+                raise CircuitError(f"پین ورودی «{pin}» در «{rec['id']}» وجود ندارد")
+            if actual in reserved:
+                raise CircuitError(f"پین «{pin}» در «{rec['id']}» چند بار مقداردهی شده است")
+            reserved.add(actual)
+        positional = iter(pin for pin in left_pins if pin not in reserved)
+        rec["pin_args"] = []
+        for pin, token, _ in bindings:
+            target_pin = named_pins[pin.casefold()] if pin else next(positional, None)
+            if target_pin is None:
+                raise CircuitError(f"تعداد ورودی‌های «{rec['id']}» بیش از تعداد پین‌های تعریف‌شده است")
+            rec["pin_args"].append((target_pin, token))
+            if token in input_targets:
+                input_targets[token].append((c.pins[target_pin], rec_idx))
 
-        for k, o in enumerate(rec["outs"]):
-            pn = right_pins[k] if k < len(right_pins) else "out"
-            sig_pt[o] = c.pins.get(pn, rec["pos"])
-            sig_owner_idx[o] = rec_idx
+        if len(rec["outs"]) > len(right_pins):
+            raise CircuitError(f"تعداد خروجی‌های «{rec['id']}» بیش از تعداد پین‌های تعریف‌شده است")
+        for signal, pin in zip(rec["outs"], right_pins):
+            sig_pt[signal] = c.pins[pin]
+            sig_owner_idx[signal] = rec_idx
+
+    left_x = min((b[0] - 140.0 for b in comp_bboxes), default=-95.0)
+    right_x = max((b[2] + 112.0 for b in comp_bboxes), default=160.0)
+    in_y = {name: (min(left_x, -95.0), (i - (len(inputs) - 1) / 2.0) * 68.0)
+            for i, name in enumerate(inputs)}
+    out_y = {name: (max(right_x, 160.0), (i - (len(outputs) - 1) / 2.0) * 68.0)
+             for i, name in enumerate(outputs)}
 
     all_y0 = min((b[1] for b in comp_bboxes), default=-60.0)
     all_y1 = max((b[3] for b in comp_bboxes), default=60.0)
@@ -4007,24 +4347,29 @@ def parse_logic(text: str) -> Schematic:
         if k == "pin":
             rec = placed.get(v[0])
             if rec and "comp" in rec:
-                pt = rec["comp"].pins.get(v[1]) or rec["comp"].pins.get(v[1].upper())
+                pt = rec["out_pins"].get(v[1].casefold())
+                if pt is None:
+                    raise CircuitError(f"پین خروجی «{v[1]}» در «{v[0]}» وجود ندارد")
                 return pt, rec["comp_idx"], rec["rank"]
         return None, None, 0
 
     track_idx = 0
     fb_idx = 0
+    nets: Dict[tuple, int] = {}
+
+    def net_for(token: str, owner: Optional[int] = None, pt: Optional[Pt] = None) -> int:
+        key = (token,) if owner is None else (owner, pt)
+        return nets.setdefault(key, len(nets))
 
     for rec in order:
         c = rec["comp"]
         dst_idx = rec["comp_idx"]
         dst_rank = rec["rank"]
         for tp, a in rec["pin_args"]:
-            if tp not in c.pins:
-                continue
             ep = c.pins[tp]
             k, v = tok_kind(a)
             if k == "const":
-                sch.add_wire([(ep[0] - 20.0, ep[1]), ep])
+                sch.add_wire([(ep[0] - 20.0, ep[1]), ep], net=net_for(a))
                 sch.add_label((ep[0] - 27.0, ep[1] + 4.0), str(v), size=10.5, anchor="end", pinned=True)
                 continue
             if k == "sig" and v in in_y:
@@ -4042,6 +4387,7 @@ def parse_logic(text: str) -> Schematic:
                 color="#334155" if is_fb else INK,
                 arrow_mid=is_fb,
                 bus_width=bw,
+                net=net_for(a, src_idx, sp),
             )
             if is_fb:
                 fb_idx += 1
@@ -4050,24 +4396,20 @@ def parse_logic(text: str) -> Schematic:
 
     for idx_i, (name, p) in enumerate(in_y.items()):
         bw = bus_widths.get(name, "")
-        targets = [
-            (rec["comp"].pins[tp], rec["comp_idx"])
-            for rec in order
-            for tp, a in rec["pin_args"]
-            if tok_kind(a) == ("sig", name) and tp in rec["comp"].pins
-        ]
+        targets = input_targets[name]
+        net = net_for(name)
         lbl_txt = f"{name}[{bw}]" if bw else name
         sch.add_label((p[0] - 14.0, p[1] + 4.0), lbl_txt, size=12.0, anchor="end", pinned=True)
         if not targets:
             continue
-        hubx = p[0] + 36.0 + idx_i * 14.0
+        hubx = p[0] + 36.0 + (idx_i % 5) * 14.0
         if len(targets) == 1 and abs(targets[0][0][1] - p[1]) < 1.5 and not _seg_hits_any_bbox(p, targets[0][0], comp_bboxes, {targets[0][1]}):
-            sch.add_wire([p, targets[0][0]], sw=3.0 if bw else 2.2, bus_width=bw)
+            sch.add_wire([p, targets[0][0]], sw=3.0 if bw else 2.2, bus_width=bw, net=net)
         else:
-            sch.add_wire([p, (hubx, p[1])], sw=3.0 if bw else 2.2, bus_width=bw)
+            sch.add_wire([p, (hubx, p[1])], sw=3.0 if bw else 2.2, bus_width=bw, net=net)
             for t_pt, t_idx in targets:
                 sub_path = _route_logic_wire((hubx, p[1]), t_pt, comp_bboxes, {t_idx}, False, track_idx, fb_idx, all_y0, all_y1)
-                sch.add_wire(sub_path, sw=3.0 if bw else 2.2)
+                sch.add_wire(sub_path, sw=3.0 if bw else 2.2, net=net)
                 track_idx += 1
 
     for name, p in out_y.items():
@@ -4075,10 +4417,14 @@ def parse_logic(text: str) -> Schematic:
         sp, src_idx, _ = src_info(name)
         if sp is None and name in in_y:
             sp, src_idx = in_y[name], None
+        elif tok_kind(name)[0] == "const":
+            sp = (p[0] - 35.0, p[1])
+            sch.add_label((sp[0] - 6, sp[1] + 4), name, size=10.5, anchor="end", pinned=True)
         if sp is not None:
             ignore = {src_idx} if src_idx is not None else set()
             path = _route_logic_wire(sp, p, comp_bboxes, ignore, False, track_idx, fb_idx, all_y0, all_y1)
-            sch.add_wire(path, sw=3.0 if bw else 2.2, arrow_end=True, bus_width=bw, no_junction=True)
+            sch.add_wire(path, sw=3.0 if bw else 2.2, arrow_end=True, bus_width=bw,
+                         net=net_for(name, src_idx, sp))
             track_idx += 1
         lbl_txt = f"{name}[{bw}]" if bw else name
         sch.add_label((p[0] + 14.0, p[1] + 4.0), lbl_txt, size=12.0, anchor="start", pinned=True)
@@ -4107,21 +4453,20 @@ _PMOS_HINTS = re.compile(r"\b(pmos|pfet|irf9\d+|bs250|vp\d+|fdp\d*p)\b", re.I)
 _PJFET_HINTS = re.compile(r"\b(pjfet|j17[4-7]|2n546[0-2])\b", re.I)
 
 
-def _merge_spice_lines(netlist: str) -> List[str]:
-    """ادغام خطوط ادامه‌دار SPICE (شروع‌شده با `+`) و حذف توضیحات `*` و `;`."""
-    merged: List[str] = []
-    for raw in (netlist or "").splitlines():
-        s = raw.strip()
-        if not s or s.startswith("*") or s.startswith(";"):
+def _merge_spice_lines(netlist: str) -> List[Tuple[int, str]]:
+    """Merge SPICE continuations and preserve source line numbers."""
+    merged: List[Tuple[int, str]] = []
+    for line_no, raw in enumerate((netlist or "").splitlines(), 1):
+        s = raw.split(";", 1)[0].strip()
+        if not s or s.startswith("*"):
             continue
-        if ";" in s:
-            s = s.split(";", 1)[0].strip()
-        if not s:
-            continue
-        if s.startswith("+") and merged:
-            merged[-1] = merged[-1] + " " + s[1:].strip()
+        if s.startswith("+"):
+            if not merged:
+                raise CircuitError(f"خط {line_no} SPICE: خط ادامه دستور قبلی ندارد")
+            start, previous = merged[-1]
+            merged[-1] = (start, previous + " " + s[1:].strip())
         else:
-            merged.append(s)
+            merged.append((line_no, s))
     return merged
 
 
@@ -4160,131 +4505,181 @@ def parse_spice(netlist: str) -> Schematic:
     sch = Schematic()
     lines = _merge_spice_lines(netlist)
     models: Dict[str, str] = {}
-    couplings: List[Tuple[str, str, str]] = []
-    items: List[Dict[str, Any]] = []
-
-    for idx_ln, s in enumerate(lines):
-        if s.startswith("."):
-            m_mod = re.match(r"^\.model\s+(\S+)\s+([A-Za-z0-9_]+)", s, re.I)
-            if m_mod:
-                models[m_mod.group(1).lower()] = m_mod.group(2).upper()
+    pending_couplings: List[Tuple[int, str, str, str]] = []
+    records: List[Tuple[int, str]] = []
+    subckt_depth = 0
+    in_control = False
+    for line_no, line in lines:
+        directive = line.split(None, 1)[0].casefold()
+        if directive == ".control":
+            in_control = True
+        elif directive == ".endc":
+            in_control = False
+        elif in_control:
             continue
-
-        parts = _spice_split_tokens(s)
-        if len(parts) < 3:
-            if idx_ln == 0 and not sch.title:
-                sch.title = s
+        elif directive == ".subckt":
+            if subckt_depth == 0:
+                sch.notes.append(f"خط {line_no} SPICE: تعریف زیرمدار در شماتیک اصلی وارد نمی‌شود")
+            subckt_depth += 1
+        elif directive == ".ends":
+            subckt_depth = max(0, subckt_depth - 1)
+        elif subckt_depth:
             continue
+        elif directive == ".end":
+            break
+        elif directive == ".model":
+            match = re.match(r"^\.model\s+(\S+)\s+([A-Za-z0-9_]+)", line, re.I)
+            if not match:
+                raise CircuitError(f"خط {line_no} SPICE: تعریف .model ناقص است")
+            models[match[1].casefold()] = match[2].upper()
+        elif directive == ".title":
+            sch.title = line[len(".title"):].strip()
+        elif directive in (".include", ".inc", ".lib"):
+            sch.notes.append(f"خط {line_no} SPICE: بارگذاری {directive} پشتیبانی نمی‌شود")
+        elif not directive.startswith("."):
+            records.append((line_no, line))
+    if subckt_depth or in_control:
+        raise CircuitError("بخش .subckt یا .control در نت‌لیست SPICE بسته نشده است")
 
-        name = parts[0]
+    def node_key(name: str) -> str:
+        key = name.casefold()
+        return "0" if key == "gnd" else key
+
+    item_by_u: Dict[str, Dict[str, Any]] = {}
+
+    for idx, (line_no, line) in enumerate(records):
+        name, *rest = _spice_split_tokens(line)
         letter = name[0].upper()
-        rest = parts[1:]
-
-        if letter == "K" and len(rest) >= 3:
-            couplings.append((rest[0].upper(), rest[1].upper(), rest[-1]))
+        cid = name.upper()
+        if idx == 0 and len(rest) < 2 and not re.search(r"\d", name) and letter != "K":
+            sch.title = sch.title or line
             continue
-
-        nodes: List[str] = []
-        value = ""
-        kind = "R"
-
-        if letter in SPICE_CTRL4:
-            if len(rest) >= 5:
-                nodes = [rest[0], rest[1]]
-                nc_p, nc_m = rest[2], rest[3]
-                gain = " ".join(rest[4:])
-                kind = SPICE_CTRL4[letter]
-                value = f"{gain}·V({nc_p},{nc_m})"
+        if letter == "K":
+            if len(rest) != 3:
+                raise CircuitError(f"خط {line_no} SPICE: {name} به دو سلف و ضریب کوپلاژ نیاز دارد")
+            pending_couplings.append((line_no, rest[0].upper(), rest[1].upper(), rest[2]))
+            continue
+        if letter not in SPICE_TWO and letter not in SPICE_MULTI and letter not in SPICE_CTRL4 and letter not in SPICE_CTRL_I:
+            if idx == 0 and not re.search(r"\d", name) and letter != "X":
+                sch.title = sch.title or line
             else:
-                nodes = rest[:2]
-                kind = SPICE_CTRL4[letter]
-                value = " ".join(rest[2:])
-        elif letter in SPICE_CTRL_I:
-            if letter == "F" and not (len(rest) >= 4 and rest[2].upper().startswith("V")):
-                nodes = rest[:2]
-                kind = "FUSE"
-                value = " ".join(rest[2:])
-            else:
-                nodes = rest[:2]
-                kind = SPICE_CTRL_I[letter]
-                vref = rest[2] if len(rest) >= 3 else "V?"
-                gain = " ".join(rest[3:]) if len(rest) >= 4 else "1"
-                value = f"{gain}·I({vref})"
-        elif letter in SPICE_TWO:
-            nodes = rest[:2]
-            value = " ".join(rest[2:]) if len(rest) >= 3 else ""
-            kind = SPICE_TWO[letter]
-            if letter == "V":
-                if re.search(r"\b(SIN|AC)\b", s, re.I):
-                    kind = "AC"
-                elif re.search(r"\b(PULSE|SQUARE)\b", s, re.I):
-                    kind = "PULSE"
-            elif letter == "D":
-                m_type = models.get((rest[2] if len(rest) >= 3 else "").lower(), "")
-                if re.search(r"\b(ZENER|BZX|1N47)\b", s, re.I) or "ZENER" in m_type:
-                    kind = "ZENER"
-                elif re.search(r"\b(LED)\b", s, re.I) or "LED" in m_type:
-                    kind = "LED"
-                elif re.search(r"\b(SCHOTTKY|1N5819|BAT\d+)\b", s, re.I):
-                    kind = "SCHOTTKY"
-        elif letter in SPICE_MULTI:
-            default_kind, pnames = SPICE_MULTI[letter]
-            npins = len(pnames)
-            if letter == "M" and len(rest) >= 5 and (
-                rest[4].lower() in models or _PMOS_HINTS.search(rest[4]) or re.search(r"nmos|nfet|irf|2n7000|bs170", rest[4], re.I)
+                sch.notes.append(f"خط {line_no} SPICE: قطعهٔ «{name}» پشتیبانی نمی‌شود")
+            continue
+        if cid in item_by_u:
+            raise CircuitError(f"خط {line_no} SPICE: نام قطعهٔ «{name}» تکراری است")
+
+        nodes = rest[:2]
+        value = " ".join(rest[2:])
+        pnames: Tuple[str, ...] = ()
+        if letter in SPICE_CTRL4 or letter == "S":
+            if letter in SPICE_CTRL4 and len(rest) > 2 and re.match(
+                r"^(?:VALUE|POLY|TABLE|LAPLACE|FREQ)\b", rest[2], re.I
             ):
-                nodes = rest[:3]
-                model_tok = rest[4]
-                value = " ".join(rest[4:])
+                sch.notes.append(f"خط {line_no} SPICE: منبع رفتاری «{name}» پشتیبانی نمی‌شود")
+                continue
+            if len(rest) < 5:
+                raise CircuitError(f"خط {line_no} SPICE: {name} به ۴ گره و مقدار یا مدل نیاز دارد")
+            kind = SPICE_CTRL4.get(letter, "SWITCH")
+            control = f"V({rest[2]},{rest[3]})"
+            value = f"{' '.join(rest[4:])} {'·' if letter != 'S' else ';'} {control}"
+        elif letter in SPICE_CTRL_I:
+            if letter == "F" and len(rest) == 3:
+                kind = "FUSE"  # Legacy two-terminal fuse syntax.
             else:
-                nodes = rest[:npins]
-                model_tok = rest[npins] if len(rest) > npins else ""
-                value = " ".join(rest[npins:]) if len(rest) > npins else ""
-
-            m_type = models.get(model_tok.lower(), "")
-            kind = default_kind
-            if letter == "Q" and (m_type == "PNP" or _PNP_HINTS.search(s)):
+                if len(rest) < 4 or not rest[2].upper().startswith("V"):
+                    raise CircuitError(f"خط {line_no} SPICE: {name} به نام منبع ولتاژ کنترل و ضریب نیاز دارد")
+                kind = SPICE_CTRL_I[letter]
+                value = f"{' '.join(rest[3:])} · I({rest[2]})"
+        elif letter in SPICE_MULTI:
+            kind, pnames = SPICE_MULTI[letter]
+            npins = len(pnames)
+            if len(rest) < npins + (0 if letter == "U" else 1):
+                raise CircuitError(f"خط {line_no} SPICE: پایه‌ها یا مدل {name} ناقص است")
+            nodes = rest[:npins]
+            if letter == "M" and len(rest) >= 5 and "=" not in rest[4] and rest[4].lower() != "off":
+                if node_key(rest[3]) != node_key(rest[2]):
+                    pnames += ("B",)
+                    nodes.append(rest[3])
+                npins += 1
+            if letter == "Q" and len(rest) >= 5 and rest[4].casefold() in models and rest[3].casefold() not in models:
+                if node_key(rest[3]) != node_key(rest[2]):
+                    sch.notes.append(f"خط {line_no} SPICE: پایهٔ زیرلایهٔ {name} در نماد BJT رسم نمی‌شود")
+                npins += 1
+            model = rest[npins] if len(rest) > npins else ""
+            value = " ".join(rest[npins:])
+            model_type = models.get(model.casefold(), "")
+            if letter == "Q" and (model_type == "PNP" or _PNP_HINTS.search(model)):
                 kind = "PNP"
-            elif letter == "M" and (m_type == "PMOS" or _PMOS_HINTS.search(s)):
+            elif letter == "M" and (model_type == "PMOS" or _PMOS_HINTS.search(model)):
                 kind = "PMOS"
-            elif letter == "J" and (m_type == "PJFET" or _PJFET_HINTS.search(s)):
+            elif letter == "J" and (model_type == "PJFET" or _PJFET_HINTS.search(model)):
                 kind = "PJFET"
         else:
-            if idx_ln == 0 and not sch.title:
-                sch.title = s
-            continue
+            if len(rest) < (2 if letter in ("V", "I") else 3):
+                raise CircuitError(f"خط {line_no} SPICE: گره‌ها یا مقدار {name} ناقص است")
+            kind = SPICE_TWO[letter]
+            if letter == "V":
+                if re.search(r"\b(PULSE|SQUARE)\b", value, re.I):
+                    kind = "PULSE"
+                elif re.search(r"\b(SIN|AC)\b", value, re.I):
+                    kind = "AC"
+            elif letter == "D":
+                model = rest[2]
+                model_type = models.get(model.casefold(), "")
+                if re.search(r"^(ZENER|BZX|1N47)", model, re.I) or "ZENER" in model_type:
+                    kind = "ZENER"
+                elif re.search(r"^LED", model, re.I) or "LED" in model_type:
+                    kind = "LED"
+                elif re.search(r"^(SCHOTTKY|1N581[789]|BAT\d+)", model, re.I) or "SCHOTTKY" in model_type:
+                    kind = "SCHOTTKY"
 
-        items.append({"kind": kind, "cid": name, "value": value, "nodes": nodes, "letter": letter})
+        item_by_u[cid] = {"kind": kind, "cid": name, "value": value,
+                          "nodes": [node_key(n) for n in nodes], "letter": letter, "pins": pnames}
 
+    items = list(item_by_u.values())
     if not items:
-        raise CircuitError("نت‌لیست SPICE خالی یا نامعتبر است")
+        detail = f" ({sch.notes[0]})" if sch.notes else ""
+        raise CircuitError("نت‌لیست SPICE قطعهٔ قابل‌رسم ندارد" + detail)
 
-    nets_of: Dict[str, List[str]] = {}
-    for it in items:
-        for nd in it["nodes"]:
-            nets_of.setdefault(nd, []).append(it["cid"])
+    couplings: List[Tuple[str, str, str]] = []
+    coupled_secondaries: Dict[str, str] = {}
+    coupled_primaries: Set[str] = set()
+    for line_no, l1, l2, value in pending_couplings:
+        if l1 == l2 or any(item_by_u.get(name, {}).get("letter") != "L" for name in (l1, l2)):
+            raise CircuitError(f"خط {line_no} SPICE: کوپلاژ باید بین دو سلف متمایز و تعریف‌شده باشد")
+        if any(name in coupled_primaries or name in coupled_secondaries for name in (l1, l2)):
+            sch.notes.append(f"خط {line_no} SPICE: کوپلاژ بیش از دو سیم‌پیچ پشتیبانی نمی‌شود")
+            continue
+        couplings.append((l1, l2, value))
+        coupled_secondaries[l2] = l1
+        coupled_primaries.add(l1)
+
+    nets_of: Dict[str, List[int]] = {}
+    for idx, it in enumerate(items):
+        for nd in set(it["nodes"]):
+            nets_of.setdefault(nd, []).append(idx)
 
     src_net = next((it["nodes"][0] for it in items if it["letter"] in ("V", "I")), items[0]["nodes"][0])
     rank: Dict[str, int] = {src_net: 0}
     frontier = [src_net]
+    visited_parts: Set[int] = set()
     while frontier:
         nf = []
         for nd in frontier:
-            for cid in nets_of.get(nd, []):
-                it = next(i for i in items if i["cid"] == cid)
-                for m_nd in it["nodes"]:
-                    if m_nd not in rank:
-                        rank[m_nd] = rank[nd] + 1
-                        nf.append(m_nd)
+            for index in nets_of[nd]:
+                if index in visited_parts:
+                    continue
+                visited_parts.add(index)
+                for other in items[index]["nodes"]:
+                    if other not in rank:
+                        rank[other] = rank[nd] + 1
+                        nf.append(other)
         frontier = nf
-    for nd in nets_of:
-        rank.setdefault(nd, max(rank.values(), default=0) + 1)
-
-    coupled_secondaries: Dict[str, Tuple[str, str]] = {}
-    coupled_primaries: Set[str] = set()
-    for l1, l2, kval in couplings:
-        coupled_secondaries[l2] = (l1, kval)
-        coupled_primaries.add(l1)
+    next_rank = max(rank.values(), default=0) + 1
+    for nd in sorted(nets_of):
+        if nd not in rank:
+            rank[nd] = next_rank
+            next_rank += 1
 
     for it in items:
         ra, rb = rank.get(it["nodes"][0], 0), rank.get(it["nodes"][-1], 0)
@@ -4305,22 +4700,19 @@ def parse_spice(netlist: str) -> Schematic:
         for r_i, it in enumerate(lst):
             pos[it["cid"]] = (col * X_SP, (r_i - (len(lst) - 1) / 2.0) * Y_SP)
 
-    item_by_u = {it["cid"].upper(): it for it in items}
-    for l2_u, (l1_u, _) in coupled_secondaries.items():
-        if l1_u in item_by_u and l2_u in item_by_u:
-            p_l1 = pos[item_by_u[l1_u]["cid"]]
-            pos[item_by_u[l2_u]["cid"]] = (p_l1[0] + 72.0, p_l1[1])
-        elif l2_u in item_by_u:
-            pos[item_by_u[l2_u]["cid"]] = (X_SP, 0.0)
+    for l2, l1 in coupled_secondaries.items():
+        px, py = pos[item_by_u[l1]["cid"]]
+        pos[item_by_u[l2]["cid"]] = (px + 72.0, py)
 
     nets: Dict[str, List[Tuple[Pt, str, str]]] = {}
     comp_by_u: Dict[str, Comp] = {}
 
     for it in items:
         cx, cy = pos[it["cid"]]
-        if it["letter"] in SPICE_MULTI:
-            _, pnames = SPICE_MULTI[it["letter"]]
-            c = add_multi(sch, it["kind"], (cx, cy), cid=it["cid"], label=it["cid"], value=it["value"])
+        if it["pins"]:
+            pnames = it["pins"]
+            c = add_multi(sch, it["kind"], (cx, cy), cid=it["cid"], label=it["cid"],
+                          value=it["value"], bulk=("B" in pnames and it["letter"] == "M"))
             comp_by_u[it["cid"].upper()] = c
             for pname, nd in zip(pnames, it["nodes"]):
                 nets.setdefault(nd, []).append((c.pins[pname], it["cid"], pname))
@@ -4359,6 +4751,8 @@ def parse_spice(netlist: str) -> Schematic:
             sch.add_label((mx, y_top - 14.0), f"k = {kval}", size=10.5, fill="#1e3a8a", pinned=True)
 
     segs: List[Tuple[Pt, Pt, str]] = []
+    net_ids = {name: idx for idx, name in enumerate(sorted(nets))}
+    obstacles = [c.bbox for c in sch.comps]
 
     def _d_ps(p: Pt, a: Pt, b: Pt) -> float:
         vx, vy = b[0] - a[0], b[1] - a[1]
@@ -4367,41 +4761,48 @@ def parse_spice(netlist: str) -> Schematic:
         return math.hypot(p[0] - (a[0] + vx * t), p[1] - (a[1] + vy * t))
 
     def _hits(a: Pt, b: Pt, node: str) -> bool:
-        for c in sch.comps:
-            x0, y0, x1, y1 = c.bbox
-            for t in (0.2, 0.4, 0.6, 0.8):
-                qx, qy = a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t
-                if x0 - 4.0 < qx < x1 + 4.0 and y0 - 4.0 < qy < y1 + 4.0:
+        ax, ay = a
+        bx, by = b
+        x0, x1 = sorted((ax, bx))
+        y0, y1 = sorted((ay, by))
+        samples = [(ax + (bx - ax) * t, ay + (by - ay) * t) for t in (0.2, 0.4, 0.6, 0.8)]
+        for cx0, cy0, cx1, cy1 in obstacles:
+            if cx0 - 4 < x1 and x0 < cx1 + 4 and cy0 - 4 < y1 and y0 < cy1 + 4:
+                if any(cx0 - 4 < x < cx1 + 4 and cy0 - 4 < y < cy1 + 4 for x, y in samples):
                     return True
-        for p, q, nd in segs:
-            if nd == node:
-                continue
-            for t in (0.2, 0.5, 0.8):
-                if _d_ps((a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t), p, q) < 6.0:
+        for p, q, net in segs:
+            if (net != node and min(p[0], q[0]) - 6 < x1 and x0 < max(p[0], q[0]) + 6
+                    and min(p[1], q[1]) - 6 < y1 and y0 < max(p[1], q[1]) + 6):
+                if any(_d_ps(point, p, q) < 6.0 for point in samples):
                     return True
         return False
 
     def _route(a: Pt, b: Pt, node: str) -> List[Pt]:
-        cands = [[a, (b[0], a[1]), b], [a, (a[0], b[1]), b]]
-        for s_off in (38, -38, 68, -68, 105, -105):
-            cands.append([a, (a[0] + s_off, a[1]), (a[0] + s_off, b[1]), b])
-            cands.append([a, (a[0], a[1] + s_off), (b[0], a[1] + s_off), b])
+        candidates = [[a, (b[0], a[1]), b], [a, (a[0], b[1]), b]]
+        for offset in (38, -38, 68, -68, 105, -105):
+            x = a[0] + offset
+            y = a[1] + offset
+            candidates.extend([[a, (x, a[1]), (x, b[1]), b], [a, (a[0], y), (b[0], y), b]])
         best, best_key = None, None
-        for cand in cands:
-            crosses = sum(1 for k in range(len(cand) - 1) if _hits(cand[k], cand[k + 1], node))
-            length = sum(
-                abs(cand[k + 1][0] - cand[k][0]) + abs(cand[k + 1][1] - cand[k][1])
-                for k in range(len(cand) - 1)
-            )
-            key = (crosses, length, len(cand))
+        seen = set()
+        for candidate in candidates:
+            path = tuple(p for i, p in enumerate(candidate) if i == 0 or p != candidate[i - 1])
+            if path in seen:
+                continue
+            seen.add(path)
+            segments = list(zip(path, path[1:]))
+            crosses = sum(_hits(p, q, node) for p, q in segments)
+            length = sum(abs(p[0] - q[0]) + abs(p[1] - q[1]) for p, q in segments)
+            key = (crosses, length, len(path))
             if best_key is None or key < best_key:
-                best, best_key = cand, key
+                best, best_key = list(path), key
+                if not crosses and (len(path) <= 3 or length == abs(b[0] - a[0]) + abs(b[1] - a[1])):
+                    break
         return best or [a, b]
 
     def _emit(path: List[Pt], node: str) -> None:
-        sch.add_wire(path)
-        for k in range(len(path) - 1):
-            segs.append((path[k], path[k + 1], node))
+        sch.add_wire(path, net=net_ids[node])
+        segs.extend((a, b, node) for a, b in zip(path, path[1:]) if a != b)
 
     def _ground_spot_free(q: Pt) -> bool:
         gx, gy = q
@@ -4410,7 +4811,7 @@ def parse_spice(netlist: str) -> Schematic:
             if x0 - 6.0 < gx + 15.0 and gx - 15.0 < x1 + 6.0 and y0 - 6.0 < gy + 24.0 and gy - 4.0 < y1 + 6.0:
                 return False
         for a, b, nd in segs:
-            if nd in ("0", "gnd", "GND"):
+            if nd == "0":
                 continue
             if _d_ps((gx, gy + 12.0), a, b) < 14.0:
                 return False
@@ -4436,7 +4837,7 @@ def parse_spice(netlist: str) -> Schematic:
         else:
             hub = pts[0][0]
 
-        if node in ("0", "gnd", "GND"):
+        if node == "0":
             anchor_g = max((p for p, _, _ in pts), key=lambda q: q[1])
             gp: Optional[Pt] = None
             for dx, dy in ((0.0, 28.0), (0.0, 48.0), (-42.0, 28.0), (42.0, 28.0), (0.0, 70.0)):
@@ -4446,10 +4847,7 @@ def parse_spice(netlist: str) -> Schematic:
                     break
             if gp is None:
                 gp = (anchor_g[0], max(anchor_g[1] + 28.0, max_comp_y + 24.0))
-            if abs(gp[0] - anchor_g[0]) > 1.0:
-                _emit([anchor_g, (gp[0], anchor_g[1]), gp], node)
-            else:
-                _emit([anchor_g, gp], node)
+            _emit(_route(anchor_g, gp, node), node)
             sch.grounds.append(gp)
 
     return sch
@@ -4475,32 +4873,34 @@ def parse_ladder(code: str) -> Schematic:
         "M": "COIL", "CR": "COIL", "LAMP": "LAMP", "PL": "LAMP",
     }
 
-    def parse_series_chain(expr: str) -> List[Tuple[str, str]]:
-        s = expr.strip()
-        if s.startswith("(") and s.endswith(")"):
-            s = s[1:-1].strip()
-        chain: List[Tuple[str, str]] = []
-        for tok in re.split(r"\s*(?:--|\+)\s*", s):
-            tok = tok.strip()
-            if not tok or tok.upper() in ("L1", "L2", "N", "PE"):
-                continue
-            m = re.match(r"^([A-Za-z0-9_]+)\s*(?:\(([^)]*)\))?$", tok)
-            if m:
-                chain.append((m.group(1).upper(), (m.group(2) or m.group(1)).strip()))
-        return chain
+    rail_names = {"L1", "L2", "L3", "N", "PE", "24V", "0V"}
+    rail_left = rail_right = None
 
-    def parse_parallel_slot(slot_str: str) -> List[List[Tuple[str, str]]]:
-        s = slot_str.strip()
-        if s.startswith("[") and s.endswith("]"):
-            s = s[1:-1].strip()
-        branches: List[List[Tuple[str, str]]] = []
-        for alt in s.split("//"):
-            ch = parse_series_chain(alt)
-            if ch:
-                branches.append(ch)
+    def parse_parallel_slot(slot: str, line_no: int) -> List[List[Tuple[str, str]]]:
+        if slot.startswith("[") and slot.endswith("]"):
+            slot = slot[1:-1].strip()
+        branches = []
+        for alt in _split_top_level(slot, "//"):
+            if alt.startswith("(") and alt.endswith(")"):
+                alt = alt[1:-1].strip()
+            chain = []
+            for part in _split_top_level(alt, "--"):
+                for tok in _split_top_level(part, "+"):
+                    m = re.fullmatch(r"([A-Za-z0-9_]+)\s*(?:\((.*)\))?", tok)
+                    if not m:
+                        raise CircuitError(f"خط {line_no} ladder: نماد «{tok}» نامعتبر است")
+                    key = m[1].upper()
+                    name = alias_map.get(key, key)
+                    if name not in TWO_PIN:
+                        raise CircuitError(f"خط {line_no} ladder: نماد «{key}» پشتیبانی نمی‌شود")
+                    chain.append((name, (m[2] or m[1]).strip()))
+            if chain:
+                branches.append(chain)
+        if not branches:
+            raise CircuitError(f"خط {line_no} ladder: شاخه خالی است")
         return branches
 
-    for raw in (code or "").splitlines():
+    for line_no, raw in enumerate((code or "").splitlines(), 1):
         s = raw.strip()
         if not s or s.startswith("#") or s.startswith("//"):
             continue
@@ -4517,11 +4917,11 @@ def parse_ladder(code: str) -> Schematic:
             continue
 
         m_b = re.match(r"^BRANCH\s*(?:\(([^)]*)\))?\s*[:=]\s*(.+)$", s, re.I)
-        if m_b and rungs:
+        if m_b:
+            if not rungs:
+                raise CircuitError(f"خط {line_no} ladder: BRANCH باید پس از یک پلهٔ اصلی بیاید")
             target_lbl = (m_b.group(1) or "").strip()
-            branch_chains = parse_parallel_slot(m_b.group(2))
-            if not branch_chains:
-                continue
+            branch_chains = parse_parallel_slot(m_b.group(2), line_no)
             prev_slots = rungs[-1][0]
             idx = None
             if target_lbl:
@@ -4529,6 +4929,8 @@ def parse_ladder(code: str) -> Schematic:
                     if any(lbl == target_lbl for ch in slot for _, lbl in ch):
                         idx = si
                         break
+                if idx is None:
+                    raise CircuitError(f"خط {line_no} ladder: کنتاکت «{target_lbl}» در پلهٔ قبلی یافت نشد")
             if idx is None:
                 for si, slot in enumerate(prev_slots):
                     if any(k in ("PB_NO", "START", "PUSH") for ch in slot for k, _ in ch):
@@ -4539,37 +4941,20 @@ def parse_ladder(code: str) -> Schematic:
             prev_slots[idx].extend(branch_chains)
             continue
 
-        raw_slots: List[str] = []
-        buf: List[str] = []
-        depth = 0
-        i_s, n_s = 0, len(s)
-        while i_s < n_s:
-            if s[i_s] in "[(":
-                depth += 1
-            elif s[i_s] in "])":
-                depth = max(0, depth - 1)
-            if depth == 0 and s.startswith("--", i_s):
-                part = "".join(buf).strip()
-                if part:
-                    raw_slots.append(part)
-                buf.clear()
-                i_s += 2
-                continue
-            buf.append(s[i_s])
-            i_s += 1
-        tail = "".join(buf).strip()
-        if tail:
-            raw_slots.append(tail)
-
-        slots: List[List[List[Tuple[str, str]]]] = []
-        for rs in raw_slots:
-            if rs.upper() in ("L1", "L2", "N", "PE"):
-                continue
-            brs = parse_parallel_slot(rs)
-            if brs:
-                slots.append(brs)
-        if slots:
-            rungs.append((slots, note))
+        raw_slots = _split_top_level(s, "--")
+        if raw_slots and raw_slots[0].upper() in rail_names:
+            base = raw_slots.pop(0).upper()
+            if rail_left and rail_left != base:
+                raise CircuitError(f"خط {line_no} ladder: برچسب ریل چپ در پله‌ها سازگار نیست")
+            rail_left = base
+        if raw_slots and raw_slots[-1].upper() in rail_names:
+            base = raw_slots.pop().upper()
+            if rail_right and rail_right != base:
+                raise CircuitError(f"خط {line_no} ladder: برچسب ریل راست در پله‌ها سازگار نیست")
+            rail_right = base
+        if not raw_slots:
+            raise CircuitError(f"خط {line_no} ladder: پله بدون المان است")
+        rungs.append(([parse_parallel_slot(slot, line_no) for slot in raw_slots], note))
 
     if not rungs:
         raise CircuitError("مدار نردبانی کنترل صنعتی خالی است")
@@ -4595,8 +4980,8 @@ def parse_ladder(code: str) -> Schematic:
 
     sch.add_wire([(x_l1, y_top), (x_l1, y_bot)], sw=2.6)
     sch.add_wire([(x_l2, y_top), (x_l2, y_bot)], sw=2.6)
-    sch.add_label((x_l1, y_top - 14.0), "L1", size=13.5, pinned=True)
-    sch.add_label((x_l2, y_top - 14.0), "L2", size=13.5, pinned=True)
+    sch.add_label((x_l1, y_top - 14.0), rail_left or "L1", size=13.5, pinned=True)
+    sch.add_label((x_l2, y_top - 14.0), rail_right or "L2", size=13.5, pinned=True)
 
     for r_idx, (slots, note) in enumerate(rungs):
         yr = ys[r_idx]
@@ -4616,10 +5001,7 @@ def parse_ladder(code: str) -> Schematic:
 
             def draw_chain(chain: List[Tuple[str, str]], y_line: float) -> None:
                 c_step = (x2 - x1) / max(len(chain), 1)
-                for ci, (k_raw, lbl) in enumerate(chain):
-                    kind = alias_map.get(k_raw, k_raw)
-                    if kind not in TWO_PIN:
-                        kind = "CONTACT_NO"
+                for ci, (kind, lbl) in enumerate(chain):
                     add_two_pin(sch, kind, (x1 + ci * c_step, y_line), (x1 + (ci + 1) * c_step, y_line), label=lbl)
 
             draw_chain(slot[0], yr)
@@ -4646,6 +5028,13 @@ def parse_ladder(code: str) -> Schematic:
 # ----------------------------------------------------------------------------
 # ۱۷. موتور دیاگرام فازوری (ورودی متنی ساده + JSON منعطف + چندپنلی + کمان زاویه)
 # ----------------------------------------------------------------------------
+def _paint(color: Any, default: str) -> str:
+    value = str(color or "").strip()
+    if re.fullmatch(r"#[\da-fA-F]{3}(?:[\da-fA-F]{3})?|[A-Za-z]+", value):
+        return value
+    return default
+
+
 _PHASOR_PALETTE: List[str] = [
     "#0072b2",
     "#d55e00",
@@ -4669,7 +5058,7 @@ def _parse_phasor_text(raw: str) -> Tuple[str, List[Dict[str, Any]]]:
             panels.append(cur_panel)
         return cur_panel
 
-    for ln in raw.splitlines():
+    for line_no, ln in enumerate(raw.splitlines(), 1):
         s = ln.strip()
         if not s or s.startswith("#") or s.startswith("//"):
             continue
@@ -4686,7 +5075,7 @@ def _parse_phasor_text(raw: str) -> Tuple[str, List[Dict[str, Any]]]:
             continue
 
         m_ang = re.match(
-            r"^angle\s*[:=]\s*([+-]?\d*\.?\d+)\s*(?:->|to|:)\s*([+-]?\d*\.?\d+)"
+            rf"^angle\s*[:=]\s*({_NUMBER})\s*(?:->|to|:)\s*({_NUMBER})"
             r"(?:\s*[:=]\s*([^\[]+))?(?:\s*\[([^\]]*)\])?$",
             s,
             re.I,
@@ -4694,7 +5083,7 @@ def _parse_phasor_text(raw: str) -> Tuple[str, List[Dict[str, Any]]]:
         if m_ang:
             p = ensure_panel()
             a_opts = m_ang.group(4) or ""
-            m_rad = re.search(r"\br(?:adius)?\s*=\s*([0-9.]+)", a_opts, re.I)
+            m_rad = re.search(rf"\br(?:adius)?\s*=\s*({_NUMBER})", a_opts, re.I)
             p["angles"].append({
                 "from": float(m_ang.group(1)),
                 "to": float(m_ang.group(2)),
@@ -4704,7 +5093,7 @@ def _parse_phasor_text(raw: str) -> Tuple[str, List[Dict[str, Any]]]:
             continue
 
         m_vec = re.match(
-            r"^(.+?)\s*=\s*([0-9.]+)\s*(?:@|\\angle|∠)\s*([+-]?[0-9.]+)\s*(?:°|deg)?(?:\s*\[([^\]]*)\])?$",
+            rf"^(.+?)\s*=\s*({_NUMBER})\s*(?:@|\\angle|∠)\s*({_NUMBER})\s*(?:°|deg)?(?:\s*\[([^\]]*)\])?$",
             s,
             re.I,
         )
@@ -4723,7 +5112,7 @@ def _parse_phasor_text(raw: str) -> Tuple[str, List[Dict[str, Any]]]:
                         color = _STROKE_COLORS[tl]
                         break
             fr = [0.0, 0.0]
-            m_fr = re.search(r"\bfrom\s*=\s*\(\s*([+-]?\d*\.?\d+)\s*,\s*([+-]?\d*\.?\d+)\s*\)", v_opts, re.I)
+            m_fr = re.search(rf"\bfrom\s*=\s*\(\s*({_NUMBER})\s*,\s*({_NUMBER})\s*\)", v_opts, re.I)
             if m_fr:
                 fr = [float(m_fr.group(1)), float(m_fr.group(2))]
             dashed = "dashed" in v_opts.lower()
@@ -4735,6 +5124,8 @@ def _parse_phasor_text(raw: str) -> Tuple[str, List[Dict[str, Any]]]:
                 "color": color,
                 "dashed": dashed,
             })
+            continue
+        raise CircuitError(f"خط {line_no} phasor نامعتبر است: {s}")
 
     return title, panels
 
@@ -4744,45 +5135,49 @@ def build_phasor_svg(code: str, width: int = 760, height: int = 380) -> str:
     raw = (code or "").strip()
     if raw.startswith("{"):
         spec = _loads_tolerant_json(raw)
-        panels = spec.get("panels") or [{
-            "caption": str(spec.get("caption", "")),
-            "vectors": spec.get("vectors", []),
-            "angles": spec.get("angles", []),
-        }]
+        panels = _records(spec, "panels") or [spec]
         title = str(spec.get("title", ""))
     else:
         title, panels = _parse_phasor_text(raw)
 
-    if not any(p.get("vectors") for p in panels):
+    panel_vectors = [_records(panel, "vectors") for panel in panels]
+    if not any(panel_vectors):
         raise CircuitError("هیچ بردار فازوری در بلوک phasor تعریف نشده است")
 
     n_p = len(panels)
-    pw = max(290.0, float(width) / max(n_p, 1))
+    captions = [_estimate_label_size(str(p.get("caption", "")), 12) for p in panels]
+    title_w, title_h = _estimate_label_size(title, 15)
+    pw = max(290.0, _number(width, "عرض phasor", positive=True) / n_p,
+             (title_w + 24) / n_p, max(w for w, _ in captions) + 32,
+             max(_estimate_label_size(str(v.get("label", "")), 12)[0]
+                 for vectors in panel_vectors for v in vectors) + 24)
     W = pw * n_p
-    H = float(height) + (30.0 if title else 0.0)
+    H = max(150.0, _number(height, "ارتفاع phasor", positive=True)) + (max(30.0, title_h) if title else 0.0)
     svg = Svg(W, H)
 
     if title:
-        svg.text(W / 2.0, 26.0, title, size=15.0, fill=INK)
+        svg.text(W / 2.0, max(26.0, title_h / 2 + 5), title, size=15.0, fill=INK)
 
-    for idx, pspec in enumerate(panels):
-        vecs = pspec.get("vectors") or []
+    for idx, (pspec, vecs) in enumerate(zip(panels, panel_vectors)):
         ox_panel = idx * pw
         pts: List[Pt] = [(0.0, 0.0)]
         resolved: List[Tuple[Pt, Pt, str, str, bool]] = []
 
         for vi, v in enumerate(vecs):
-            mag = float(v.get("mag", 1.0))
-            ang = math.radians(float(v.get("deg", 0.0)))
-            fr = v.get("from", [0.0, 0.0])
-            x0, y0 = float(fr[0]), float(fr[1])
+            mag = _number(v.get("mag", 1.0), "اندازهٔ بردار")
+            if mag < 0:
+                raise CircuitError("اندازهٔ بردار فازوری نمی‌تواند منفی باشد")
+            ang = math.radians(_number(v.get("deg", 0.0), "زاویهٔ بردار") % 360)
+            x0, y0 = _numeric_pair(v.get("from", [0.0, 0.0]), "مبدأ بردار")
             x1, y1 = x0 + mag * math.cos(ang), y0 + mag * math.sin(ang)
+            if not all(map(math.isfinite, (x1, y1))):
+                raise CircuitError("مختصات انتهای بردار فازوری بیش از محدودهٔ عددی است")
             pts.extend([(x0, y0), (x1, y1)])
             c_in = v.get("color")
             if c_in and str(c_in).lower() in _STROKE_COLORS:
                 col = _STROKE_COLORS[str(c_in).lower()]
             else:
-                col = str(c_in) if c_in else _PHASOR_PALETTE[vi % len(_PHASOR_PALETTE)]
+                col = _paint(c_in, _PHASOR_PALETTE[vi % len(_PHASOR_PALETTE)])
             resolved.append(((x0, y0), (x1, y1), str(v.get("label", "")), col, bool(v.get("dashed", False))))
 
         xs = [p[0] for p in pts]
@@ -4790,11 +5185,13 @@ def build_phasor_svg(code: str, width: int = 760, height: int = 380) -> str:
         span_x = max(max(xs) - min(xs), 1e-3)
         span_y = max(max(ys) - min(ys), 1e-3)
         pad_x = 68.0
-        top_off = 38.0 if title else 18.0
-        bot_off = 44.0
-        scale = max(12.0, min((pw - 2.0 * pad_x) / span_x, (H - top_off - bot_off - 40.0) / span_y))
-        cx = ox_panel + pw / 2.0 - ((min(xs) + max(xs)) / 2.0) * scale
-        cy = top_off + (H - top_off - bot_off) / 2.0 + ((min(ys) + max(ys)) / 2.0) * scale
+        top_off = max(38.0, title_h + 12) if title else 18.0
+        bot_off = max(44.0, captions[idx][1] + 14)
+        scale = min((pw - 2.0 * pad_x) / span_x, max(18.0, H - top_off - bot_off - 40.0) / span_y)
+        if scale <= 0 or not math.isfinite(scale):
+            raise CircuitError("دامنهٔ بردارهای فازوری بیش از محدودهٔ قابل‌رسم است")
+        cx = ox_panel + pw / 2.0 - (min(xs) / 2.0 + max(xs) / 2.0) * scale
+        cy = top_off + (H - top_off - bot_off) / 2.0 + (min(ys) / 2.0 + max(ys) / 2.0) * scale
 
         def to_px(pt: Pt) -> Pt:
             return (cx + pt[0] * scale, cy - pt[1] * scale)
@@ -4804,16 +5201,25 @@ def build_phasor_svg(code: str, width: int = 760, height: int = 380) -> str:
         if idx > 0:
             svg.line(ox_panel, top_off + 8.0, ox_panel, H - 14.0, stroke="#cbd5e1", sw=1.0, dash="4,4")
 
-        for a_spec in (pspec.get("angles") or []):
-            a1 = math.radians(float(a_spec.get("from", 0.0)))
-            a2 = math.radians(float(a_spec.get("to", 30.0)))
-            r_arc = float(a_spec.get("radius", 36.0))
+        for a_spec in _records(pspec, "angles"):
+            start = _number(a_spec.get("from", 0.0), "آغاز کمان")
+            finish = _number(a_spec.get("to", 30.0), "پایان کمان")
+            delta = finish - start
+            if not math.isfinite(delta) or abs(delta) > 360.0:
+                raise CircuitError("کمان فازوری باید حداکثر یک دور کامل باشد")
+            a1 = math.radians(start % 360)
+            a2 = a1 + math.radians(delta)
+            r_arc = _number(a_spec.get("radius", 36.0), "شعاع کمان", positive=True)
             p_a1 = (cx + r_arc * math.cos(a1), cy - r_arc * math.sin(a1))
             p_a2 = (cx + r_arc * math.cos(a2), cy - r_arc * math.sin(a2))
             diff = a2 - a1
             large = 1 if abs(diff) > math.pi else 0
             sweep = 0 if diff > 0 else 1
-            svg.arc(p_a1[0], p_a1[1], p_a2[0], p_a2[1], r_arc, sweep=sweep, large=large, stroke="#64748b", sw=1.5)
+            if abs(delta) == 360:
+                svg.circle(cx, cy, r_arc, stroke="#64748b", sw=1.5)
+            elif delta:
+                svg.arc(p_a1[0], p_a1[1], p_a2[0], p_a2[1], r_arc, sweep=sweep,
+                        large=large, stroke="#64748b", sw=1.5)
             amid = (a1 + a2) / 2.0
             svg.body.append(
                 label_to_svg_text(
@@ -4829,9 +5235,13 @@ def build_phasor_svg(code: str, width: int = 760, height: int = 380) -> str:
         lbl_items: List[LabelItem] = []
         for p0, p1, lbl, col, dashed in resolved:
             sp0, sp1 = to_px(p0), to_px(p1)
-            svg.line(sp0[0], sp0[1], sp1[0], sp1[1], stroke=col, sw=2.5, dash="5,4" if dashed else None)
+            length = math.dist(sp0, sp1)
             ang = math.atan2(sp1[1] - sp0[1], sp1[0] - sp0[0])
-            svg.arrow(sp1[0], sp1[1], ang, length=8.5, color=col)
+            if length < 1:
+                svg.circle(*sp1, 2.1, fill=col, stroke=col, sw=0.8)
+            else:
+                svg.line(sp0[0], sp0[1], sp1[0], sp1[1], stroke=col, sw=2.5, dash="5,4" if dashed else None)
+                svg.arrow(sp1[0], sp1[1], ang, length=min(8.5, length), color=col)
             if lbl:
                 lx = sp1[0] + 16.0 * math.cos(ang)
                 ly = sp1[1] + 16.0 * math.sin(ang) + 4.0
@@ -4839,13 +5249,18 @@ def build_phasor_svg(code: str, width: int = 760, height: int = 380) -> str:
                 lbl_items.append(LabelItem(pt=(lx, ly), text=lbl, size=12.0, anchor=anc, fill=col, halo=2.5))
 
         for it in _resolve_label_collisions(lbl_items):
-            svg.body.append(
-                label_to_svg_text(it.text, it.pt[0], it.pt[1], size=it.size, anchor=it.anchor, fill=it.fill, halo=it.halo)
-            )
+            label_w, label_h = _estimate_label_size(it.text, it.size)
+            left = label_w if it.anchor == "end" else (0 if it.anchor == "start" else label_w / 2)
+            right = label_w - left
+            lx = clamp(it.pt[0], ox_panel + 8 + left, ox_panel + pw - 8 - right)
+            ly = clamp(it.pt[1], top_off + label_h / 2, H - bot_off - label_h / 2)
+            svg.body.append(label_to_svg_text(it.text, lx, ly, size=it.size, anchor=it.anchor,
+                                              fill=it.fill, halo=it.halo))
 
         cap = str(pspec.get("caption", ""))
         if cap:
-            svg.text(ox_panel + pw / 2.0, H - 14.0, cap, size=12.0, fill="#334155")
+            svg.text(ox_panel + pw / 2.0, H - max(14.0, captions[idx][1] / 2 + 2),
+                     cap, size=12.0, fill="#334155")
 
     return svg.finish()
 
@@ -4856,7 +5271,7 @@ def build_phasor_svg(code: str, width: int = 760, height: int = 380) -> str:
 def _parse_wiring_text(raw: str) -> Dict[str, Any]:
     """پارسر سینتکس متنی ساده برای سیم‌کشی کانال‌محور (پشتیبانی از ۱ یا ۲ ستون)."""
     spec: Dict[str, Any] = {"title": "", "blocks": [], "connections": []}
-    for ln in raw.splitlines():
+    for line_no, ln in enumerate(raw.splitlines(), 1):
         s = ln.strip()
         if not s or s.startswith("#") or s.startswith("//"):
             continue
@@ -4895,6 +5310,8 @@ def _parse_wiring_text(raw: str) -> Dict[str, Any]:
                 "label": (m_w.group(3) or "").strip(),
                 "color": col,
             })
+            continue
+        raise CircuitError(f"خط {line_no} wiring نامعتبر است: {s}")
     return spec
 
 
@@ -4902,33 +5319,52 @@ def build_wiring_svg(code: str, width: int = 780) -> str:
     """رندرر سیم‌کشی ترمینال-به-ترمینال کانال‌محور (تک‌ستونه و دوستونه)."""
     raw = (code or "").strip()
     spec = _loads_tolerant_json(raw) if raw.startswith("{") else _parse_wiring_text(raw)
-    blocks = spec.get("blocks") or []
-    conns = spec.get("connections") or []
+    blocks = _records(spec, "blocks")
+    conns = _records(spec, "connections")
     if not blocks:
         raise CircuitError("بلوک wiring حداقل به یک بلوک ترمینال نیاز دارد")
+
+    known: Set[str] = set()
+    left_blocks, right_blocks = [], []
+    for block in blocks:
+        bid = str(block.get("id", ""))
+        if not bid or bid in known:
+            raise CircuitError(f"شناسهٔ بلوک wiring خالی یا تکراری است: «{bid}»")
+        known.add(bid)
+        raw_pins = block.get("pins")
+        if not isinstance(raw_pins, list) or any(not isinstance(pin, (str, int)) for pin in raw_pins):
+            raise CircuitError(f"ترمینال‌های «{bid}» باید یک آرایه باشند")
+        names = [str(pin) for pin in raw_pins]
+        if not names or "" in names or len(names) != len(set(names)):
+            raise CircuitError(f"ترمینال‌های «{bid}» خالی یا تکراری‌اند")
+        side = str(block.get("side", block.get("col", "right"))).casefold()
+        if side in ("left", "l", "0"):
+            left_blocks.append(block)
+        elif side in ("right", "r", "1"):
+            right_blocks.append(block)
+        else:
+            raise CircuitError(f"ستون «{side}» برای بلوک «{bid}» معتبر نیست")
 
     title = str(spec.get("title", ""))
     pin_pitch = 24.0
     block_gap = 28.0
-    box_w = 188.0
+    box_w = max(188.0, max(_estimate_label_size(str(b.get("title") or b["id"]), 11)[0]
+                            for b in blocks) + 20)
     n_tracks = max(len(conns), 1)
     track_gap = 16.0
     channel_w = max(90.0, n_tracks * track_gap + 56.0)
 
-    left_blocks = [b for b in blocks if str(b.get("side") or b.get("col") or "right").lower() in ("left", "l", "0")]
-    right_blocks = [b for b in blocks if b not in left_blocks]
     two_col = bool(left_blocks and right_blocks)
 
     y_start = 56.0 if title else 24.0
     pin_pos: Dict[str, Pt] = {}
-    pin_side: Dict[str, str] = {}
     boxes_geom: List[Tuple[float, float, float, float, str, str, List[Tuple[str, float]]]] = []
 
     if two_col:
         x_left = 34.0
         x_chan_start = x_left + box_w + 26.0
         x_right = x_chan_start + channel_w + 18.0
-        W = max(float(width), x_right + box_w + 38.0)
+        W = max(_number(width, "عرض wiring", positive=True), x_right + box_w + 38.0)
 
         yl = y_start
         for b in left_blocks:
@@ -4939,7 +5375,6 @@ def build_wiring_svg(code: str, width: int = 780) -> str:
                 py = yl + 28.0 + pi * pin_pitch
                 key = f"{b['id']}.{pn}"
                 pin_pos[key] = (x_left + box_w, py)
-                pin_side[key] = "left"
                 pys.append((pn, py))
             boxes_geom.append((x_left, yl, box_w, bh, str(b.get("title") or b["id"]), "left", pys))
             yl += bh + block_gap
@@ -4953,7 +5388,6 @@ def build_wiring_svg(code: str, width: int = 780) -> str:
                 py = yr + 28.0 + pi * pin_pitch
                 key = f"{b['id']}.{pn}"
                 pin_pos[key] = (x_right, py)
-                pin_side[key] = "right"
                 pys.append((pn, py))
             boxes_geom.append((x_right, yr, box_w, bh, str(b.get("title") or b["id"]), "right", pys))
             yr += bh + block_gap
@@ -4961,7 +5395,7 @@ def build_wiring_svg(code: str, width: int = 780) -> str:
         H = max(yl, yr) + 20.0
     else:
         x_box = channel_w + 48.0
-        W = max(float(width), x_box + box_w + 56.0)
+        W = max(_number(width, "عرض wiring", positive=True), x_box + box_w + 56.0)
         y_cur = y_start
         for b in blocks:
             pins = [str(p) for p in (b.get("pins") or [])]
@@ -4971,33 +5405,45 @@ def build_wiring_svg(code: str, width: int = 780) -> str:
                 py = y_cur + 28.0 + pi * pin_pitch
                 key = f"{b['id']}.{pn}"
                 pin_pos[key] = (x_box, py)
-                pin_side[key] = "right"
                 pys.append((pn, py))
             boxes_geom.append((x_box, y_cur, box_w, bh, str(b.get("title") or b["id"]), "right", pys))
             y_cur += bh + block_gap
         H = y_cur + 20.0
         x_chan_start = x_box - 28.0
 
+    W = max(W, _estimate_label_size(title, 15)[0] + 20)
     svg = Svg(W, H)
     if title:
         svg.text(W / 2.0, 26.0, title, size=15.0, fill=INK)
 
     lbl_items: List[LabelItem] = []
+    active_pins: Dict[Pt, str] = {}
+
+    def lead(point: Pt) -> Tuple[Pt, Pt]:
+        x, y = point
+        # A small offset per side separates coincident horizontal runs between opposite blocks.
+        left_terminal = two_col and x == x_left + box_w
+        direction = 1 if left_terminal else -1
+        return (x + 8 * direction, y), (x + 8 * direction, y + 4 * direction)
+
     for ti, cn in enumerate(conns):
         k1, k2 = str(cn.get("from", "")), str(cn.get("to", ""))
         p1, p2 = pin_pos.get(k1), pin_pos.get(k2)
-        if not p1 or not p2:
-            continue
+        if p1 is None or p2 is None:
+            missing = k1 if p1 is None else k2
+            raise CircuitError(f"ترمینال «{missing}» در wiring تعریف نشده است")
+        if k1 == k2:
+            raise CircuitError(f"اتصال ترمینال «{k1}» به خودش در wiring معتبر نیست")
         c_raw = cn.get("color")
-        col = _STROKE_COLORS.get(str(c_raw).lower(), str(c_raw)) if c_raw else _PHASOR_PALETTE[ti % len(_PHASOR_PALETTE)]
+        fallback = _PHASOR_PALETTE[ti % len(_PHASOR_PALETTE)]
+        col = _STROKE_COLORS.get(str(c_raw).lower(), _paint(c_raw, fallback))
         tx = (x_chan_start + ti * track_gap) if two_col else (x_chan_start - ti * track_gap)
-        svg.path(
-            f"M {p1[0]:.1f} {p1[1]:.1f} L {tx:.1f} {p1[1]:.1f} "
-            f"L {tx:.1f} {p2[1]:.1f} L {p2[0]:.1f} {p2[1]:.1f}",
-            stroke=col, sw=2.1,
-        )
-        svg.circle(p1[0], p1[1], 3.3, fill=col, stroke=col, sw=1.0)
-        svg.circle(p2[0], p2[1], 3.3, fill=col, stroke=col, sw=1.0)
+        a0, a1 = lead(p1)
+        b0, b1 = lead(p2)
+        points = [p1, a0, a1, (tx, a1[1]), (tx, b1[1]), b1, b0, p2]
+        svg.path("M " + " L ".join(f"{x:.1f} {y:.1f}" for x, y in points), stroke=col, sw=2.1)
+        active_pins.setdefault(p1, col)
+        active_pins.setdefault(p2, col)
         if cn.get("label"):
             lbl_items.append(
                 LabelItem(
@@ -5024,6 +5470,9 @@ def build_wiring_svg(code: str, width: int = 780) -> str:
                 svg.circle(bx, py, 3.8, fill="#ffffff", stroke=INK, sw=1.8)
                 svg.text(bx + 10.0, py + 4.0, pn, size=10.0, anchor="start", fill="#334155")
 
+    for pin, col in active_pins.items():
+        svg.circle(*pin, 2.6, fill=col, stroke=col, sw=0.7)
+
     for it in _resolve_label_collisions(lbl_items):
         svg.body.append(
             label_to_svg_text(
@@ -5038,35 +5487,115 @@ def build_wiring_svg(code: str, width: int = 780) -> str:
 # ----------------------------------------------------------------------------
 # ۱۹. رندرر امن SVG خام و کامپایلر فارسی‌سازگار XeLaTeX/TikZ با Fallback داخلی
 # ----------------------------------------------------------------------------
-_DANGEROUS_SVG_TAGS = re.compile(
-    r"<\s*(?:script|foreignObject|iframe|object|embed|meta)\b[\s\S]*?"
-    r"</\s*(?:script|foreignObject|iframe|object|embed|meta)\s*>|"
-    r"<\s*(?:script|foreignObject|iframe|object|embed|meta)\b[^>]*/?>",
-    re.IGNORECASE,
-)
-_DANGEROUS_SVG_ATTRS = re.compile(
-    r"\s+on[a-zA-Z]+\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s>]+)",
-    re.IGNORECASE,
-)
-_EXTERNAL_HREF_RE = re.compile(
-    r"\s+(?:xlink:)?href\s*=\s*(\"|')\s*(?:javascript:|data:text/html|https?:|file:|//)[^\"']*\1",
-    re.IGNORECASE,
-)
+_SVG_TAGS = frozenset("""
+    svg g defs title desc line rect circle ellipse path polygon polyline text tspan textPath
+    a symbol use image clipPath mask marker pattern linearGradient radialGradient stop filter
+    feBlend feColorMatrix feComposite feFlood feGaussianBlur feMerge feMergeNode feOffset
+""".split())
+_SVG_PRESENTATION = frozenset("""
+    fill fill-rule fill-opacity stroke stroke-width stroke-linecap stroke-linejoin stroke-miterlimit
+    stroke-dasharray stroke-dashoffset stroke-opacity opacity color stop-color stop-opacity
+    flood-color flood-opacity clip-path clip-rule mask filter marker-start marker-mid marker-end
+    display visibility font-family font-style font-weight font-size text-anchor baseline-shift
+    dominant-baseline alignment-baseline letter-spacing word-spacing direction unicode-bidi
+    color-interpolation color-interpolation-filters paint-order vector-effect shape-rendering
+""".split())
+_SVG_ATTRS = _SVG_PRESENTATION | frozenset("""
+    id x y x1 y1 x2 y2 cx cy r rx ry fx fy fr dx dy rotate width height d points viewBox
+    preserveAspectRatio pathLength transform gradientTransform gradientUnits spreadMethod offset
+    patternUnits patternContentUnits patternTransform markerUnits markerWidth markerHeight orient
+    refX refY clipPathUnits maskUnits maskContentUnits textLength lengthAdjust startOffset
+    filterUnits primitiveUnits in in2 result mode type values operator k1 k2 k3 k4 stdDeviation
+""".split())
+_SVG_LOCAL_REF = re.compile(r"#[\w.:-]+")
+_SVG_LOCAL_URL = re.compile(r"""url\(\s*['"]?#[\w.:-]+['"]?\s*\)""", re.I)
+_SVG_IMAGE_DATA = re.compile(r"data:image/(?:png|jpeg|gif|webp);base64,([A-Za-z0-9+/=\s]+)", re.I)
+
+
+def _safe_svg_value(value: str) -> bool:
+    # CSS escapes and URL indirection are not needed for this static subset.
+    if "\\" in value or "@" in value:
+        return False
+    return "(" not in value or bool(
+        _SVG_LOCAL_URL.fullmatch(value.strip()) or
+        re.fullmatch(r"[\w.,%+\-() ]+", value) and
+        not re.search(r"\b(?:url|var|attr|image|expression)\b", value, re.I)
+    )
+
+
+def _safe_inline_style(style: str) -> str:
+    accepted = []
+    for declaration in style.split(";"):
+        key, sep, value = declaration.partition(":")
+        key, value = key.strip().lower(), value.strip()
+        if sep and key in _SVG_PRESENTATION and _safe_svg_value(value):
+            accepted.append(f"{key}:{value}")
+    return ";".join(accepted)
+
+
+def _safe_inline_image(value: str) -> bool:
+    match = _SVG_IMAGE_DATA.fullmatch(value)
+    if not match:
+        return False
+    try:
+        from io import BytesIO
+        from PIL import Image
+
+        data = base64.b64decode(re.sub(r"\s+", "", match[1]), validate=True)
+        with Image.open(BytesIO(data), formats=["PNG", "JPEG", "GIF", "WEBP"]) as img:
+            _check_raster_size(*img.size)
+        return True
+    except Exception:
+        return False
 
 
 def sanitize_svg(svg_str: str) -> str:
-    """پاک‌سازی کامل SVG از XXE، XSS و SSRF پیش از تبدیل به PNG."""
-    s = (svg_str or "").strip()
-    if "<svg" not in s.lower():
-        raise CircuitError("ورودی شامل تگ معتبر <svg> نیست")
-    s = re.sub(r"<!DOCTYPE[\s\S]*?(?:\[[\s\S]*?\]\s*)?>", "", s, flags=re.IGNORECASE)
-    s = re.sub(r"<!ENTITY[\s\S]*?>", "", s, flags=re.IGNORECASE)
-    s = re.sub(r"<\?xml-stylesheet[\s\S]*?\?>", "", s, flags=re.IGNORECASE)
-    s = _DANGEROUS_SVG_TAGS.sub("", s)
-    s = _DANGEROUS_SVG_ATTRS.sub("", s)
-    s = _EXTERNAL_HREF_RE.sub("", s)
-    s = re.sub(r"url\(\s*['\"]?\s*(?:https?:|file:|//)[^)]*\)", "none", s, flags=re.IGNORECASE)
-    return s
+    """Keep a static SVG subset, including local references and inline raster images."""
+    text = (svg_str or "").strip()
+    if len(text) > _MAX_SVG_CHARS:
+        raise CircuitError("اندازهٔ SVG بیش از حد مجاز است")
+    if re.search(r"<!\s*(?:DOCTYPE|ENTITY)\b", text, re.I):
+        raise SecurityError("تعریف DTD یا ENTITY در SVG پشتیبانی نمی‌شود")
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError as exc:
+        raise CircuitError(f"ساختار XML تصویر SVG نامعتبر است: {exc}") from exc
+
+    def local_tag(tag: str) -> str:
+        namespaced = f"{{{_SVG_NS}}}"
+        return tag[len(namespaced):] if tag.startswith(namespaced) else tag
+
+    if local_tag(root.tag) != "svg":
+        raise CircuitError("ریشهٔ ورودی باید یک عنصر SVG باشد")
+    stack = [(root, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > 64:
+            raise CircuitError("تودرتویی عناصر SVG بیش از حد مجاز است")
+        node.tag = local_tag(node.tag)
+        hyperlink = node.tag == "a"
+        if hyperlink:
+            node.tag = "g"
+        href = node.get("href") or node.get(f"{{{_XLINK_NS}}}href") or ""
+        attrs = {key: value for key, value in node.attrib.items()
+                 if key in _SVG_ATTRS and _safe_svg_value(value)}
+        style = _safe_inline_style(node.get("style", ""))
+        if style:
+            attrs["style"] = style
+        if not hyperlink and (_SVG_LOCAL_REF.fullmatch(href) or (node.tag == "image" and _safe_inline_image(href))):
+            attrs["href"] = href
+            attrs["xlink:href"] = href  # SVG 1.1 converters such as older CairoSVG versions.
+        node.attrib.clear()
+        node.attrib.update(attrs)
+        for child in list(node):
+            if local_tag(child.tag) not in _SVG_TAGS:
+                node.remove(child)
+            else:
+                stack.append((child, depth + 1))
+
+    root.set("xmlns", _SVG_NS)
+    root.set("xmlns:xlink", _XLINK_NS)
+    return ET.tostring(root, encoding="unicode")
 
 
 def render_raw_svg(svg_code: str, dpi: int = 150) -> bytes:
@@ -5088,27 +5617,33 @@ def _render_tikz_latex_with_info(
     timeout: int = 25,
     allow_fallback: bool = True,
 ) -> Tuple[bytes, List[str]]:
-    """کامپایلر امن XeLaTeX/TikZ با پشتیبانی فارسی و fallback خودکار به رندرر داخلی."""
-    if _DANGEROUS_TEX_CMDS.search(tex_code or ""):
-        raise SecurityError("دستور LaTeX ناامن (\\write18 / \\input / \\openin ...) مسدود شد")
+    """Compile a TikZ document with shell escape disabled, or try the local parser."""
+    text = (tex_code or "").strip()
+    if not text:
+        raise CircuitError("کد TikZ/LaTeX خالی است")
+    if _DANGEROUS_TEX_CMDS.search(text):
+        raise SecurityError("دستور LaTeX خارج از محدودهٔ رندر مسدود شد")
 
-    warnings: List[str] = []
-    needs_persian = has_rtl(tex_code)
+    dpi = _number(dpi, "DPI", positive=True)
+    timeout = _number(timeout, "زمان کامپایل", positive=True)
+    warning = ""
+    needs_persian = has_rtl(text)
     compiler = shutil.which("xelatex") or (None if needs_persian else shutil.which("pdflatex"))
-
-    if compiler and pymupdf is not None:
-        body = (tex_code or "").strip()
-        if r"\documentclass" not in body:
+    if compiler is None:
+        warning = "کامپایلر XeLaTeX برای متن فارسی یافت نشد" if needs_persian else "کامپایلر XeLaTeX/pdfLaTeX یافت نشد"
+    elif pymupdf is None:
+        warning = "تبدیل PDF تولیدشده توسط LaTeX به PyMuPDF نیاز دارد"
+    else:
+        body = text
+        if not re.search(r"\\documentclass\b", body):
+            if not re.search(r"\\begin\{(?:circuitikz|tikzpicture)\}", body):
+                body = "\\begin{tikzpicture}\n" + body + "\n\\end{tikzpicture}"
             fa_preamble = ""
             if needs_persian:
-                fa_font = "Tahoma"
-                fpath = _find_persian_font_path()
-                if fpath is not None and "vazir" in fpath.name.lower():
-                    fa_font = "Vazirmatn"
-                fa_preamble = (
-                    "\\usepackage{xepersian}\n"
-                    f"\\settextfont{{{fa_font}}}\n"
-                )
+                font = _find_persian_font_path()
+                selected = (f"\\settextfont[Path={{{font.parent.as_posix()}/}}]{{{font.name}}}\n"
+                            if font is not None else "\\settextfont{Tahoma}\n")
+                fa_preamble = "\\usepackage{xepersian}\n" + selected
             body = (
                 "\\documentclass[border=6pt]{standalone}\n"
                 "\\usepackage{tikz}\n"
@@ -5123,41 +5658,39 @@ def _render_tikz_latex_with_info(
             )
         try:
             with tempfile.TemporaryDirectory(prefix="sarv_tikz_") as td:
-                tex_path = Path(td) / "diagram.tex"
-                pdf_path = Path(td) / "diagram.pdf"
-                tex_path.write_text(body, encoding="utf-8")
+                directory = Path(td)
+                (directory / "diagram.tex").write_text(body, encoding="utf-8")
+                pdf = directory / "diagram.pdf"
                 proc = subprocess.run(
                     [compiler, "-interaction=nonstopmode", "-halt-on-error", "-no-shell-escape", "diagram.tex"],
-                    cwd=td,
-                    capture_output=True,
-                    timeout=timeout,
+                    env={**os.environ, "openin_any": "p", "openout_any": "p"},
+                    cwd=td, capture_output=True, timeout=timeout,
                 )
-                if proc.returncode == 0 and pdf_path.is_file():
-                    zoom = float(dpi) / 72.0
-                    doc = pymupdf.open(str(pdf_path))
-                    try:
-                        pix = doc[0].get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
-                        data = pix.tobytes("png")
-                    finally:
-                        doc.close()
-                    _png_size(data)
-                    return data, warnings
-                err_tail = (proc.stdout or proc.stderr).decode("utf-8", "replace")[-300:]
-                warnings.append(
-                    f"کامپایل {Path(compiler).name} ناموفق بود؛ تلاش با رندرر داخلی: "
-                    f"{err_tail.splitlines()[-1] if err_tail else ''}"
-                )
-        except Exception as exc:
-            warnings.append(f"خطای اجرای TeX ({exc})؛ استفاده از رندرر برداری داخلی.")
-    else:
-        if not allow_fallback:
-            raise CircuitError("کامپایلر XeLaTeX/pdfLaTeX روی سیستم یافت نشد")
-        warnings.append("XeLaTeX روی سیستم نصب نیست؛ نمودار با رندرر برداری داخلی (v4.0) رسم شد.")
+                if proc.returncode != 0 or not pdf.is_file():
+                    output = (proc.stdout + proc.stderr).decode("utf-8", "replace")
+                    error = next((line for line in output.splitlines() if line.startswith("!")), "")
+                    raise CircuitError(error[:280] if error else f"کد خروج کامپایلر: {proc.returncode}")
+                with pymupdf.open(str(pdf)) as doc:
+                    if len(doc) != 1:
+                        raise CircuitError("خروجی TikZ باید PDF تک‌صفحه‌ای باشد")
+                    page = doc[0]
+                    zoom = dpi / 72
+                    _check_raster_size(page.rect.width * zoom, page.rect.height * zoom)
+                    data = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False).tobytes("png")
+                _png_size(data)
+                return data, []
+        except subprocess.TimeoutExpired:
+            warning = f"کامپایل {Path(compiler).name} در زمان تعیین‌شده به پایان نرسید"
+        except (OSError, RuntimeError, ValueError) as exc:
+            warning = f"کامپایل یا تبدیل {Path(compiler).name} ناموفق بود: {exc}"
 
-    if allow_fallback:
-        sch = parse_circuitikz(tex_code)
-        return render_schematic(sch, dpi=dpi), warnings
-    raise CircuitError("کامپایل TikZ/LaTeX ناموفق بود")
+    if not allow_fallback:
+        raise CircuitError(warning)
+    try:
+        sch = parse_circuitikz(text)
+        return render_schematic(sch, dpi=dpi), [warning + "؛ رندرر داخلی استفاده شد.", *sch.notes]
+    except CircuitError as exc:
+        raise CircuitError(f"{warning}؛ رندر داخلی نیز ناموفق بود: {exc}") from exc
 
 
 def render_tikz_latex(tex_code: str, dpi: int = 200, timeout: int = 25, allow_fallback: bool = True) -> bytes:
@@ -5169,9 +5702,10 @@ def render_tikz_latex(tex_code: str, dpi: int = 200, timeout: int = 25, allow_fa
 # ۲۰. پنل ترکیبی (Composite — پشتیبانی از JSON منعطف و DSL متنی + کپشن فارسی)
 # ----------------------------------------------------------------------------
 def _caption_png(text: str, width_px: int, dpi: int) -> bytes:
-    w_pt = max(64.0, width_px * 72.0 / max(dpi, 1))
-    s = Svg(w_pt, 28)
-    s.text(w_pt / 2.0, 18.0, text, size=11.5, fill="#1e293b")
+    w_pt = width_px * 72.0 / dpi
+    h_pt = max(28.0, _estimate_label_size(text, 11.5)[1] + 5)
+    s = Svg(w_pt, h_pt)
+    s.text(w_pt / 2.0, h_pt / 2 + 3, text, size=11.5, fill="#1e293b")
     return svg_to_png(s.finish(), dpi)
 
 
@@ -5204,44 +5738,64 @@ def _parse_composite_text(raw: str) -> Dict[str, Any]:
     }
 
 
-def render_composite(code: str, dpi: int = 150) -> bytes:
+def _render_composite_with_info(code: str, dpi: int, allow_unsafe_python: bool,
+                                depth: int) -> Tuple[bytes, List[str]]:
+    if depth >= 5:
+        raise CircuitError("عمق پنل‌های تودرتوی composite بیش از حد مجاز است")
     if pymupdf is None:
         raise RasterizationError("رندر پنل ترکیبی نیازمند PyMuPDF است")
     raw = (code or "").strip()
     spec = _loads_tolerant_json(raw) if raw.startswith("{") else _parse_composite_text(raw)
-    items = spec.get("items") or []
+    items = _records(spec, "items")
     if not items:
         raise CircuitError("بلوک composite شامل هیچ آیتمی نیست")
 
-    plots_mod = _try_import("engine_plots_3d")
     plot_tags = {
         "plot2d", "plot", "pgfplots", "plot3d", "plot3d-implicit", "implicit3d",
         "plot-polar", "polar", "plot-multi", "multi", "plot-oblique", "oblique",
         "mermaid", "flowchart", "fsm", "dot",
     }
     pngs: List[Tuple[bytes, str]] = []
-    for it in items:
+    warnings: List[str] = []
+    input_pixels = 0
+    for idx, it in enumerate(items, 1):
         tag = str(it.get("tag", "circuit")).lower()
         sub_code = str(it.get("code", ""))
         cap = str(it.get("caption", ""))
-        if tag in plot_tags and plots_mod is not None:
-            res = plots_mod.render(sub_code, tag, dpi=dpi, strict=True)
-            pngs.append((res.png, cap))
-        else:
-            res = render_circuit(sub_code, tag, dpi=dpi, strict=True)
-            pngs.append((res.png, cap))
+        try:
+            if tag in plot_tags:
+                plots_mod = _try_import("engine_plots_3d")
+                if plots_mod is None:
+                    raise CircuitError("موتور نمودار engine_plots_3d در دسترس نیست")
+                res = plots_mod.render(sub_code, tag, dpi=dpi, strict=True)
+            else:
+                res = render_circuit(sub_code, tag, dpi=dpi, strict=True,
+                                     allow_unsafe_python=allow_unsafe_python, _composite_depth=depth + 1)
+        except Exception as exc:
+            raise CircuitError(f"پنل {idx} ({tag}): {exc}") from exc
+        w, h = _png_size(res.png)
+        input_pixels += w * h
+        if input_pixels > _MAX_RASTER_PIXELS:
+            raise RasterizationError("مجموع اندازهٔ پنل‌های composite بیش از حد مجاز است")
+        pngs.append((res.png, cap))
+        warnings.extend(f"پنل {idx} ({tag}): {message}" for message in res.warnings)
 
     layout = str(spec.get("layout", "row")).lower()
+    if layout not in {"row", "col", "grid"}:
+        raise CircuitError(f"چیدمان «{layout}» در composite نامعتبر است")
     pixmaps = [pymupdf.Pixmap(p) for p, _ in pngs]
     gap = 18
-    has_cap = any(c for _, c in pngs)
-    cap_h = int(round(28 * dpi / 72.0)) + 6 if has_cap else 0
-    cols = 1 if layout == "col" else (2 if layout == "grid" else len(pixmaps))
-    rows = math.ceil(len(pixmaps) / max(cols, 1))
-    colw = [max(pixmaps[r * cols + c].width for r in range(rows) if r * cols + c < len(pixmaps)) for c in range(cols)]
-    rowh = [max(pixmaps[r * cols + c].height for c in range(cols) if r * cols + c < len(pixmaps)) + cap_h for r in range(rows)]
+    cols = 1 if layout == "col" else (min(2, len(pixmaps)) if layout == "grid" else len(pixmaps))
+    rows = math.ceil(len(pixmaps) / cols)
+    cap_sizes = [_estimate_label_size(cap, 11.5) if cap else (0, 0) for _, cap in pngs]
+    colw = [max(max(pixmaps[i].width, math.ceil((cap_sizes[i][0] + 12) * dpi / 72))
+                for i in range(c, len(pixmaps), cols)) for c in range(cols)]
+    rowh = [max(pixmaps[i].height + (math.ceil(max(28, cap_sizes[i][1] + 5) * dpi / 72) + 6
+                                    if pngs[i][1] else 0)
+                for i in range(r * cols, min((r + 1) * cols, len(pixmaps)))) for r in range(rows)]
     W = sum(colw) + gap * (cols + 1)
     H = sum(rowh) + gap * (rows + 1)
+    _check_raster_size(W, H)
 
     doc = pymupdf.open()
     try:
@@ -5269,11 +5823,16 @@ def render_composite(code: str, dpi: int = 150) -> bytes:
     finally:
         doc.close()
     _png_size(data)
+    return data, warnings
+
+
+def render_composite(code: str, dpi: int = 150) -> bytes:
+    data, _ = _render_composite_with_info(code, dpi, False, 0)
     return data
 
 
 # ----------------------------------------------------------------------------
-# ۲۱. اجرای کنترل‌شدهٔ SchemDraw (غیرفعال به‌صورت پیش‌فرض — ایمن در برابر RCE)
+# ۲۱. اجرای اختیاری کد مورداعتماد SchemDraw در فرایند جداگانه
 # ----------------------------------------------------------------------------
 _BANNED_SD_NAMES = frozenset({
     "eval", "exec", "compile", "open", "getattr", "setattr", "delattr",
@@ -5281,7 +5840,6 @@ _BANNED_SD_NAMES = frozenset({
     "os", "sys", "subprocess", "shutil", "pathlib", "socket", "ctypes", "importlib",
 })
 _BANNED_SD_ATTRS = _BANNED_SD_NAMES | {"save", "savefig", "write", "writelines", "system", "popen", "remove", "unlink"}
-_SD_LOCK = threading.RLock()
 
 
 def _validate_schemdraw_ast(py_code: str) -> ast.Module:
@@ -5314,16 +5872,30 @@ def run_schemdraw(py_code: str, dpi: int = 150, allow_unsafe_python: bool = Fals
             "از سینتکس امن circuitikz / blockdiag / spice / logic / ladder / svg استفاده کنید "
             "یا گزینهٔ allow_unsafe_python=True را صراحتاً فعال نمایید."
         )
+    dpi = _number(dpi, "DPI", positive=True)
+    env = {**os.environ, "MPLBACKEND": "Agg"}
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), "--schemdraw-worker", str(dpi)],
+            input=py_code.encode("utf-8"), capture_output=True, env=env, timeout=20,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise CircuitError("اجرای SchemDraw از ۲۰ ثانیه بیشتر شد") from exc
+    if proc.returncode:
+        message = proc.stderr.decode("utf-8", "replace").strip().splitlines()
+        reason = message[-1] if message else f"exit status {proc.returncode}"
+        error_type = SecurityError if proc.returncode == 2 else CircuitError
+        raise error_type(f"اجرای SchemDraw ناموفق بود: {reason[:400]}")
+    _png_size(proc.stdout)
+    return proc.stdout
+
+
+def _schemdraw_worker(py_code: str, dpi: float) -> bytes:
+    tree = _validate_schemdraw_ast(py_code)
     sd = _try_import("schemdraw")
     if sd is None:
         raise CircuitError("کتابخانهٔ schemdraw نصب نیست: pip install schemdraw")
-    _mpl = _try_import("matplotlib")
-    if _mpl is not None:
-        try:
-            _mpl.use("Agg")
-        except Exception:
-            pass
-    tree = _validate_schemdraw_ast(py_code)
+    sd.use("svg")
     safe = {
         n: getattr(_builtins, n)
         for n in (
@@ -5347,19 +5919,13 @@ def run_schemdraw(py_code: str, dpi: int = 150, allow_unsafe_python: bool = Fals
         "schemdraw": sd, "elm": elm_mod, "elements": elm_mod,
         "__builtins__": safe, "__name__": "__circuit__",
     }
-    with _SD_LOCK:
-        old_show = getattr(sd, "show", None)
-        sd.show = lambda *a, **k: None
-        try:
-            exec(compile(tree, "<user_circuit>", "exec"), ns, ns)
-            for v in list(ns.values()):
-                if isinstance(v, sd.Drawing):
-                    data = v.get_imagedata("svg")
-                    return svg_to_png(data.decode("utf-8") if isinstance(data, bytes) else str(data), dpi)
-            raise CircuitError("هیچ schemdraw.Drawing در اسکریپت ساخته نشد")
-        finally:
-            if old_show is not None:
-                sd.show = old_show
+    sd.show = lambda *a, **k: None
+    exec(compile(tree, "<user_circuit>", "exec"), ns, ns)
+    for value in ns.values():
+        if isinstance(value, sd.Drawing):
+            data = value.get_imagedata("svg")
+            return render_raw_svg(data.decode("utf-8") if isinstance(data, bytes) else str(data), dpi)
+    raise CircuitError("هیچ schemdraw.Drawing در اسکریپت ساخته نشد")
 
 
 # ----------------------------------------------------------------------------
@@ -5404,6 +5970,8 @@ class RenderResult:
     meta: Dict[str, Any] = field(default_factory=dict)
 
     def save(self, path: str) -> str:
+        if not self.png:
+            raise RasterizationError("ذخیرهٔ PNG ممکن نیست: " + " | ".join(self.warnings))
         with open(path, "wb") as fh:
             fh.write(self.png)
         return path
@@ -5413,43 +5981,70 @@ class RenderResult:
         return self.kind != "error"
 
 
+_CIRCUIT_TAG_ALIASES = {
+    "circuitikz": "circuitikz", "circuit": "circuitikz", "tikz": "circuitikz",
+    "tikzpicture": "circuitikz", "tex": "circuitikz",
+    "tikz-latex": "tikz-latex", "xelatex": "tikz-latex", "latex-tikz": "tikz-latex",
+    "blockdiag": "blockdiag", "blockdiagram": "blockdiag", "block": "blockdiag",
+    "sequential": "blockdiag", "control": "blockdiag",
+    "svg": "svg", "pid": "svg", "physical": "svg",
+    "spice": "spice", "netlist": "spice", "cir": "spice",
+    "schemdraw": "schemdraw",
+    "logic": "logic", "gates": "logic", "digital": "logic",
+    "ladder": "ladder", "industrial": "ladder", "nema": "ladder",
+    "phasor": "phasor",
+    "wiring": "wiring", "harness": "wiring",
+    "composite": "composite",
+}
+
+
+CIRCUIT_FENCE_TAGS = frozenset(_CIRCUIT_TAG_ALIASES) - {"tikz", "tikzpicture", "tex"}
+
+
 def classify_circuit(code: str, tag: str = "") -> str:
-    """تشخیص هوشمند قالب مدار/بلوک‌دیاگرام حتی بدون تگ زبان صریح."""
-    t = (tag or "").strip().lower()
-    tm = {
-        "circuitikz": "circuitikz", "circuit": "circuitikz", "tikz": "circuitikz", "tex": "circuitikz",
-        "tikz-latex": "tikz-latex", "xelatex": "tikz-latex", "latex-tikz": "tikz-latex",
-        "blockdiag": "blockdiag", "blockdiagram": "blockdiag", "block": "blockdiag",
-        "sequential": "blockdiag", "control": "blockdiag",
-        "svg": "svg", "pid": "svg", "physical": "svg",
-        "spice": "spice", "netlist": "spice", "cir": "spice",
-        "schemdraw": "schemdraw",
-        "logic": "logic", "gates": "logic", "digital": "logic",
-        "ladder": "ladder", "industrial": "ladder", "nema": "ladder",
-        "phasor": "phasor",
-        "wiring": "wiring", "harness": "wiring",
-        "composite": "composite",
-    }
-    if t in tm:
-        return tm[t]
+    """Identify a supported circuit format or use a known explicit tag."""
+    if tag is None:
+        tag = ""
+    if not isinstance(code, str) or not isinstance(tag, str):
+        raise CircuitError("کد مدار و برچسب قالب باید رشتهٔ متنی باشند")
+    t = tag.strip().lower()
+    if t in _CIRCUIT_TAG_ALIASES:
+        return _CIRCUIT_TAG_ALIASES[t]
+    if t:
+        raise CircuitError(f"برچسب «{t}» در موتور مدار پشتیبانی نمی‌شود")
 
     s = (code or "").strip()
-    low = s.lower()
-    if "<svg" in low and "</svg>" in low:
+    if re.match(r"^(?:(?:<\?xml[^?]*\?>|<!--.*?-->)\s*)*<(?:\w+:)?svg(?=\s|/?>)",
+                s, re.I | re.S):
         return "svg"
-    if r"\begin{circuitikz}" in s or r"\begin{tikzpicture}" in s or (r"\draw" in s and any(k in s for k in ("to[", "--", "|-", "-|", "rectangle"))):
+    if s.startswith("{"):
+        spec = _loads_tolerant_json(s)
+        if "items" in spec:
+            return "composite"
+        if {"vectors", "panels"}.intersection(spec):
+            return "phasor"
+        if {"boxes", "sums", "inputs", "outputs", "clocks"}.intersection(spec):
+            return "blockdiag"
+        if "blocks" in spec:
+            blocks = _records(spec, "blocks")
+            if any({"pins", "side", "col"}.intersection(b) for b in blocks):
+                return "wiring"
+            return "blockdiag"
+    if re.search(r"\\documentclass\b", s) and re.search(r"\\begin\{(?:circuitikz|tikzpicture)\}", s):
+        return "tikz-latex"
+    if re.search(r"\\begin\{(?:circuitikz|tikzpicture)\}|^\s*\\(?:draw|path|node|coordinate|brace)\b", s, re.M):
         return "circuitikz"
-    if re.search(r"^\s*(?:box|sum)\s+[A-Za-z_]", s, re.I | re.M) or (s.startswith("{") and ('"boxes"' in s or '"clocks"' in s)):
+    if re.search(r"^\s*(?:box|sum)\s+[A-Za-z_]", s, re.I | re.M):
         return "blockdiag"
-    if re.search(r"^\s*block\s+[A-Za-z0-9_-]+.*:", s, re.I | re.M) or (s.startswith("{") and '"blocks"' in s and '"connections"' in s):
+    if re.search(r"^\s*block\s+[A-Za-z0-9_-]+.*:", s, re.I | re.M):
         return "wiring"
-    if re.search(r"^\s*[^=\n]+=\s*[0-9.]+\s*(?:@|\\angle|∠)\s*[+-]?[0-9.]+", s, re.M) or (s.startswith("{") and '"vectors"' in s):
+    if re.search(rf"^\s*[^=\n]+=\s*{_NUMBER}\s*(?:@|\\angle|∠)\s*{_NUMBER}", s, re.M):
         return "phasor"
-    if re.search(r"^\s*-{3,}\s*(?:item|panel)\s+", s, re.I | re.M) or (s.startswith("{") and '"items"' in s):
+    if re.search(r"^\s*-{3,}\s*(?:item|panel)\s+", s, re.I | re.M):
         return "composite"
-    if "schemdraw" in s or "elm." in s:
+    if re.search(r"^\s*(?:import\s+schemdraw|from\s+schemdraw\b)|\b(?:schemdraw\.Drawing|elm\.\w+)", s, re.M):
         return "schemdraw"
-    if re.search(r"^\s*L1\s*--", s, re.I | re.M) or re.search(r"^\s*BRANCH\s*[:=(]", s, re.I | re.M):
+    if re.search(r"^\s*(?:L[123]|24V|0V|N|PE)\s*--", s, re.I | re.M) or re.search(r"^\s*BRANCH\s*[:=(]", s, re.I | re.M):
         return "ladder"
     if re.search(r"^\s*(IN|OUT|INPUT|OUTPUT)\s+", s, re.I | re.M) or re.search(
         r"^\s*[A-Za-z_][\w'\[\]:/]*(?:\s*,\s*[A-Za-z_][\w'\[\]:/]*)*\s*=\s*[A-Za-z_][A-Za-z0-9_]*\s*\(",
@@ -5457,9 +6052,16 @@ def classify_circuit(code: str, tag: str = "") -> str:
         re.M,
     ):
         return "logic"
-    if re.findall(r"^[RCLDVIQMJUXSZEGHFK]\w*\s+\S+\s+\S+", s, re.I | re.M) or re.search(r"^\s*\.model\b", s, re.I | re.M):
+    if re.search(r"^[ \t]*[RCLDVIQMJUXSZEGHFK]\w*[ \t]+\S+[ \t]+\S+|^\s*\.(?:model|subckt|title)\b",
+                 s, re.I | re.M):
         return "spice"
     raise CircuitError("قالب ورودی مدار/بلوک‌دیاگرام تشخیص داده نشد")
+
+
+_SCHEMATIC_PARSERS = {
+    "circuitikz": parse_circuitikz, "blockdiag": parse_blockdiag, "spice": parse_spice,
+    "logic": parse_logic, "ladder": parse_ladder,
+}
 
 
 def render_circuit(
@@ -5471,50 +6073,48 @@ def render_circuit(
     allow_unsafe_python: bool = False,
     width: Optional[int] = None,
     height: Optional[int] = None,
+    _composite_depth: int = 0,
     **kw,
 ) -> RenderResult:
+    kind = ""
     try:
         kind = classify_circuit(code, tag)
-    except CircuitError as exc:
-        if strict:
-            raise
-        return RenderResult(render_error_png("تشخیص ناموفق", str(exc), (code or "")[:400]), "error", [str(exc)])
-
-    try:
-        if kind == "circuitikz":
-            sch = parse_circuitikz(code)
-            return RenderResult(render_schematic(sch, dpi), kind, meta={"comps": len(sch.comps), "blocks": len(sch.blocks), "wires": len(sch.wires)})
-        if kind == "blockdiag":
-            sch = parse_blockdiag(code)
-            return RenderResult(render_schematic(sch, dpi), kind, meta={"blocks": len(sch.blocks), "wires": len(sch.wires)})
-        if kind == "spice":
-            sch = parse_spice(code)
-            return RenderResult(render_schematic(sch, dpi), kind, meta={"comps": len(sch.comps), "wires": len(sch.wires)})
-        if kind == "logic":
-            sch = parse_logic(code)
-            return RenderResult(render_schematic(sch, dpi), kind, meta={"comps": len(sch.comps), "wires": len(sch.wires)})
-        if kind == "ladder":
-            sch = parse_ladder(code)
-            return RenderResult(render_schematic(sch, dpi), kind, meta={"comps": len(sch.comps)})
+        dpi = _number(dpi, "DPI", positive=True)
+        parser = _SCHEMATIC_PARSERS.get(kind)
+        if parser is not None:
+            sch = parser(code)
+            return RenderResult(
+                render_schematic(sch, dpi), kind, sch.notes.copy(),
+                {"comps": len(sch.comps), "blocks": len(sch.blocks), "wires": len(sch.wires)},
+            )
         if kind == "phasor":
-            return RenderResult(svg_to_png(build_phasor_svg(code, width or 760, height or 380), dpi), kind)
+            src = build_phasor_svg(code, 760 if width is None else width, 380 if height is None else height)
+            return RenderResult(svg_to_png(src, dpi), kind)
         if kind == "wiring":
-            return RenderResult(svg_to_png(build_wiring_svg(code, width or 780), dpi), kind)
+            return RenderResult(svg_to_png(build_wiring_svg(code, 780 if width is None else width), dpi), kind)
         if kind == "svg":
             return RenderResult(render_raw_svg(code, dpi=dpi), kind)
         if kind == "tikz-latex":
-            data, warns = _render_tikz_latex_with_info(code, dpi=dpi, allow_fallback=True)
-            return RenderResult(data, kind, warnings=warns)
+            data, warnings = _render_tikz_latex_with_info(code, dpi=dpi)
+            return RenderResult(data, kind, warnings=warnings)
         if kind == "composite":
-            return RenderResult(render_composite(code, dpi=dpi), kind)
+            data, warnings = _render_composite_with_info(code, dpi, allow_unsafe_python, _composite_depth)
+            return RenderResult(data, kind, warnings=warnings)
         if kind == "schemdraw":
             return RenderResult(run_schemdraw(code, dpi=dpi, allow_unsafe_python=allow_unsafe_python), kind)
         raise CircuitError(f"قالب نامعتبر: {kind}")
     except Exception as exc:
-        logger.exception("render_circuit failed (%s)", kind)
+        logger.debug("render_circuit failed (%s)", kind or "classification", exc_info=True)
         if strict:
             raise
-        return RenderResult(render_error_png(f"خطا در رندر {kind}", str(exc), (code or "")[:400]), "error", [str(exc)])
+        warnings = [str(exc)]
+        title = f"خطا در رندر {kind}" if kind else "تشخیص ناموفق"
+        try:
+            png = render_error_png(title, str(exc), str(code or "")[:400])
+        except Exception as card_error:
+            warnings.append(f"ساخت کارت خطا ناموفق بود: {card_error}")
+            png = b""
+        return RenderResult(png, "error", warnings)
 
 
 # ----------------------------------------------------------------------------
@@ -5580,6 +6180,14 @@ def build_sequential_circuit_preset() -> Schematic:
 
 class CircuitEngine:
     """API عمومی کاملاً سازگار با نسخه‌های قبلی + متدهای تخصصی v4.0."""
+
+    @staticmethod
+    def has_rasterizer() -> bool:
+        return any((pymupdf, resvg_py, cairosvg)) or bool(shutil.which("rsvg-convert"))
+
+    @staticmethod
+    def has_composite_backend() -> bool:
+        return pymupdf is not None
 
     @staticmethod
     def render_half_wave_preset() -> bytes:
@@ -5730,6 +6338,14 @@ def _self_test() -> None:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--schemdraw-worker":
+        try:
+            sys.stdout.buffer.write(_schemdraw_worker(sys.stdin.buffer.read().decode("utf-8"), float(sys.argv[2])))
+        except CircuitError as exc:
+            print(exc, file=sys.stderr)
+            raise SystemExit(2 if isinstance(exc, SecurityError) else 1)
+        raise SystemExit(0)
+
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     _self_test()
     print(f"circuit-engine v{__version__} — self-test: OK")
@@ -5804,6 +6420,9 @@ clock پالس ساعت (Clock) -> ff.south""",
     print(f"ساخت گالری تست v{__version__} در {out}")
     for fname, (tag, code) in demos.items():
         res = render_circuit(code, tag, dpi=150)
-        res.save(os.path.join(out, fname))
+        if res.png:
+            res.save(os.path.join(out, fname))
         print(f"  [{'OK ' if res.ok else 'ERR'}] {fname:32s} kind={res.kind}")
+        for warning in res.warnings:
+            print(f"      {warning}")
     print("پایان.")
