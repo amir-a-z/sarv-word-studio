@@ -33,7 +33,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import unicodedata
 import uuid
+from bisect import bisect_right
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, List, Optional, Sequence, Tuple
@@ -119,8 +121,6 @@ except Exception:
     _l2m_converter = None
     _HAS_LATEX2MATHML = False
 
-_FENCE_MARK = "\x60\x60\x60"
-
 # Regex constants for _fallback_preview_html (BUG-03 & BUG-05)
 _FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})([^\n]*)$")
 _MATH_ENV_BEGIN_RE = re.compile(
@@ -143,16 +143,11 @@ _INLINE_TOKEN_RE = re.compile(
 
 def _detect_dir(text: str) -> str:
     for ch in text or "":
-        if (
-            "\u0600" <= ch <= "\u06FF"
-            or "\u0750" <= ch <= "\u077F"
-            or "\u08A0" <= ch <= "\u08FF"
-            or "\uFB50" <= ch <= "\uFDFF"
-            or "\uFE70" <= ch <= "\uFEFF"
-        ):
-            return "rtl"
-        if ("A" <= ch <= "Z") or ("a" <= ch <= "z"):
+        direction = unicodedata.bidirectional(ch)
+        if direction == "L":
             return "ltr"
+        if direction in ("R", "AL"):
+            return "rtl"
     return "rtl"
 
 
@@ -358,7 +353,7 @@ def _fallback_preview_html(content: str, font_fa: str = "B Nazanin") -> str:
     """
     _ = font_fa  # Applied safely via JS CSSOM on #word-page (never injected into <style>)
     lines = (content or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    if not "".join(lines).strip():
+    if not (content or "").strip():
         return (
             '<div class="doc-empty">محیط پیش‌نمایش سند آماده است؛ با تایپ در ویرایشگر یا انتخاب از «المان‌های آماده»، '
             "خروجی هماهنگ با Word بلافاصله در این برگه رندر می‌شود.</div>"
@@ -367,6 +362,16 @@ def _fallback_preview_html(content: str, font_fa: str = "B Nazanin") -> str:
     parts: List[str] = []
     i = 0
     n = len(lines)
+    math_closers: dict[str, list[int]] = {}
+
+    def next_math_closer(delimiter: str, after: int) -> int:
+        if delimiter not in math_closers:
+            math_closers[delimiter] = [
+                idx for idx, line in enumerate(lines) if line.rstrip().endswith(delimiter)
+            ]
+        positions = math_closers[delimiter]
+        at = bisect_right(positions, after)
+        return positions[at] if at < len(positions) else -1
 
     while i < n:
         raw_line = lines[i]
@@ -452,11 +457,7 @@ def _fallback_preview_html(content: str, font_fa: str = "B Nazanin") -> str:
                 )
                 i += 1
                 continue
-            close_idx = -1
-            for j in range(i + 1, n):
-                if close_tok in lines[j]:
-                    close_idx = j
-                    break
+            close_idx = next_math_closer(close_tok, i)
             if close_idx != -1:
                 end_ln = close_idx + 1
                 math_raw = "\n".join(lines[i:close_idx + 1]).strip()
@@ -479,11 +480,7 @@ def _fallback_preview_html(content: str, font_fa: str = "B Nazanin") -> str:
                 i += 1
                 continue
             if s == "$$" or (len(s) > 2 and "$$" not in s[2:]):
-                close_idx = -1
-                for j in range(i + 1, n):
-                    if "$$" in lines[j]:
-                        close_idx = j
-                        break
+                close_idx = next_math_closer("$$", i)
                 if close_idx != -1:
                     end_ln = close_idx + 1
                     math_raw = "\n".join(lines[i:close_idx + 1]).strip()
@@ -643,37 +640,28 @@ def _os_copy_to_clipboard(text: str) -> bool:
                 ["clip"],
                 input=text.encode("utf-16le"),
                 check=False,
+                timeout=3,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if proc.returncode == 0:
                 return True
         elif sys.platform == "darwin":
-            proc = subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=False)
+            proc = subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=False, timeout=3)
             if proc.returncode == 0:
                 return True
         else:
-            for cmd in (["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]):
+            commands = (["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"])
+            for cmd in commands:
                 try:
-                    proc = subprocess.run(cmd, input=text.encode("utf-8"), check=False)
+                    proc = subprocess.run(cmd, input=text.encode("utf-8"), check=False, timeout=3)
                     if proc.returncode == 0:
                         return True
-                except FileNotFoundError:
+                except (FileNotFoundError, subprocess.TimeoutExpired):
                     continue
     except Exception:
         log.exception("_os_copy_to_clipboard subprocess failed")
 
-    # Universal tkinter fallback
-    try:
-        import tkinter as tk
-        root = tk.Tk()
-        root.withdraw()
-        root.clipboard_clear()
-        root.clipboard_append(text)
-        root.update()
-        root.destroy()
-        return True
-    except Exception:
-        return False
+    return False
 
 
 def _confirm_close_if_dirty(api: "ApiCore", window: Any = None) -> bool:
@@ -699,7 +687,8 @@ def _confirm_close_if_dirty(api: "ApiCore", window: Any = None) -> bool:
                     "Sarv Studio — تأیید خروج",
                     MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
                 )
-                return res == IDYES
+                if res:
+                    return res == IDYES
             except Exception:
                 log.exception("native MessageBoxW close confirmation failed")
 
@@ -721,12 +710,14 @@ class ApiCore:
     def __init__(self):
         self._lock = threading.Lock()
         self._task: Optional[dict] = None
+        self._completed_tasks: OrderedDict[str, dict] = OrderedDict()
         self._generated: set = set()
         self._dirty = False
         self._caps_cache = None
         # Instance-scoped preview cache protected by self._lock (fixes BUG-09)
-        self._preview_cache: "OrderedDict[str, dict]" = OrderedDict()
+        self._preview_cache: OrderedDict[tuple[str, bytes], dict] = OrderedDict()
         self._preview_cache_max = 32
+        self._preview_entry_max_bytes = 512 * 1024
 
     def get_capabilities(self):
         if self._caps_cache is None:
@@ -734,18 +725,19 @@ class ApiCore:
                 self._caps_cache = get_capabilities()
             except Exception:
                 log.exception("get_capabilities")
-                self._caps_cache = {"version": APP_VERSION, "renderers": {}}
+                return {"version": APP_VERSION, "renderers": {}}
         return self._caps_cache
 
     def check_fonts(self, names):
         if isinstance(names, str):
             names = [names]
+        if not isinstance(names, (list, tuple)):
+            return []
         try:
-            return check_fonts(list(names or []))
+            return check_fonts(names)
         except Exception:
             log.exception("check_fonts")
-            # Return neutral unknown status (None) instead of false-positive True (BUG-14)
-            return [{"name": n, "installed": None} for n in (names or [])]
+            return [{"name": str(n), "installed": None} for n in names]
 
     def copy_to_clipboard(self, text):
         """Python-side clipboard bridge for PyWebView opaque origins (BUG-11)."""
@@ -784,89 +776,86 @@ class ApiCore:
             return validate_document(content or "")
         except Exception:
             log.exception("validate_document")
-            return {"issues": [], "stats": {}}
+            return {"issues": [{"type": "Validation", "error": "اعتبارسنجی سند ناموفق بود."}], "stats": {}}
 
     def render_preview(self, content, font_fa="B Nazanin", force=False):
-        text = content or ""
-        font = font_fa or "B Nazanin"
-        cache_key = hashlib.sha256(f"{font}\0{text}".encode("utf-8", "ignore")).hexdigest()
+        if not isinstance(content, str) and content is not None:
+            return {"success": False, "html": "", "stats": {}, "issues": []}
 
+        text = content or ""
+        font = font_fa if isinstance(font_fa, str) and font_fa else "B Nazanin"
+        digest = hashlib.sha256(text.encode("utf-8", "surrogatepass")).digest()
+        cache_key = (font, digest)
         if not force:
             with self._lock:
-                if cache_key in self._preview_cache:
+                cached = self._preview_cache.get(cache_key)
+                if cached is not None:
                     self._preview_cache.move_to_end(cache_key)
-                    return self._preview_cache[cache_key]
-
-        val = {"issues": [], "stats": {}}
-        result = None
-        engine_failed = False
+                    return cached
 
         try:
-            engine_fn = getattr(word_engine, "render_preview_html", None)
-            if callable(engine_fn):
-                out = engine_fn(text, font_fa=font)
-                if isinstance(out, dict) and "html" in out:
-                    result = {
-                        "success": bool(out.get("success", True)),
-                        "html": out.get("html") or "",
-                        "stats": out.get("stats") or {},
-                        "issues": out.get("issues") or [],
-                    }
-                elif isinstance(out, str):
-                    val = self.validate_document(text)
-                    result = {
-                        "success": True,
-                        "html": out,
-                        "stats": val.get("stats", {}),
-                        "issues": val.get("issues", []),
-                    }
-        except Exception:
-            engine_failed = True
-            log.exception("render_preview_html in word_engine failed; falling back")
-
-        if result is None:
-            val = self.validate_document(text)
-            try:
+            out = word_engine.render_preview_html(text, font_fa=font)
+            if isinstance(out, str):
+                out = {"html": out, **self.validate_document(text)}
+            if (
+                isinstance(out, dict)
+                and out.get("success", True)
+                and isinstance(out.get("html"), str)
+            ):
                 result = {
                     "success": True,
-                    "html": _fallback_preview_html(text, font),
-                    "stats": val.get("stats", {}),
-                    "issues": val.get("issues", []),
-                    "fallback": True,
+                    "html": out["html"],
+                    "stats": out.get("stats") or {},
+                    "issues": out.get("issues") or [],
                 }
-            except Exception as e:
-                log.exception("render_preview fallback failed")
-                safe_err = html_lib.escape(str(e))
-                return {
-                    "success": False,
-                    "html": f'<div class="doc-empty">خطا در رندر پیش‌نمایش: {safe_err}</div>',
-                    "stats": val.get("stats", {}),
-                    "issues": val.get("issues", []),
-                }
+                if sys.getsizeof(result["html"]) <= self._preview_entry_max_bytes:
+                    with self._lock:
+                        self._preview_cache[cache_key] = result
+                        self._preview_cache.move_to_end(cache_key)
+                        if len(self._preview_cache) > self._preview_cache_max:
+                            self._preview_cache.popitem(last=False)
+                return result
+        except Exception:
+            log.exception("render_preview_html in word_engine failed; falling back")
 
-        # Only cache authoritative successful renders (never cache errors or transient fallback — BUG-09)
-        if result.get("success") is True and not engine_failed:
-            with self._lock:
-                self._preview_cache[cache_key] = result
-                self._preview_cache.move_to_end(cache_key)
-                if len(self._preview_cache) > self._preview_cache_max:
-                    self._preview_cache.popitem(last=False)
+        val = self.validate_document(text)
+        try:
+            return {
+                "success": True,
+                "html": _fallback_preview_html(text, font),
+                "stats": val.get("stats", {}),
+                "issues": val.get("issues", []),
+                "fallback": True,
+            }
+        except Exception:
+            log.exception("render_preview fallback failed")
+            return {
+                "success": False,
+                "html": '<div class="doc-empty">خطا در رندر پیش‌نمایش.</div>',
+                "stats": val.get("stats", {}),
+                "issues": val.get("issues", []),
+            }
 
-        return result
+    def _output_target(self, folder, filename):
+        clean, problems = sanitize_filename(filename or "")
+        destination = Path(folder.strip()).expanduser().resolve() if folder.strip() else None
+        ok, message = validate_output_folder(str(destination) if destination else "")
+        if not ok or destination is None:
+            return None, clean, problems, message
+        target = destination / clean
+        if target.is_symlink() or (target.exists() and not target.is_file()):
+            return None, clean, problems, "مسیر مقصد باید یک فایل عادی باشد."
+        return target, clean, problems, ""
 
     def check_target(self, folder, filename):
         try:
-            clean, problems = sanitize_filename(filename or "")
-            ok, msg = validate_output_folder(folder or "")
-            exists = False
-            if clean and ok:
-                exists = (Path(folder) / clean).exists()
+            target, clean, problems, message = self._output_target(folder or "", filename)
             return {
-                "valid": bool(clean and ok),
+                "valid": target is not None,
                 "sanitized": clean,
-                "exists": exists,
+                "exists": target is not None and target.exists(),
                 "problems": problems,
-                "folder_error": "" if ok else msg,
+                "folder_error": message,
             }
         except Exception as e:
             log.exception("check_target")
@@ -879,8 +868,24 @@ class ApiCore:
             }
 
     def start_generation(self, params):
+        if not isinstance(params, dict):
+            return {"started": False, "error": "تنظیمات تولید سند معتبر نیست."}
+        params = dict(params)
+        content = params.get("content")
+        if not isinstance(content, str) or not content.strip():
+            return {"started": False, "error": "متن سند خالی است یا معتبر نیست."}
+        folder = params.get("folder")
+        font = params.get("font_fa") or "B Nazanin"
+        overwrite = params.get("overwrite", True)
+        if (
+            (folder is not None and not isinstance(folder, str))
+            or not isinstance(font, str)
+            or not isinstance(overwrite, bool)
+        ):
+            return {"started": False, "error": "تنظیمات تولید سند معتبر نیست."}
+
         with self._lock:
-            if self._task and self._task["state"] == "running":
+            if self._task is not None:
                 return {
                     "started": False,
                     "error": "یک عملیات تولید هم‌اکنون در حال اجراست؛ لطفاً صبر کنید.",
@@ -893,7 +898,6 @@ class ApiCore:
                 "message": "آماده‌سازی…",
                 "result": None,
             }
-        params = dict(params or {})
 
         def _cb(pct, msg):
             with self._lock:
@@ -903,20 +907,19 @@ class ApiCore:
 
         def _run():
             try:
-                folder = params.get("folder") or self.get_default_folder()
-                fname = params.get("filename") or "output"
-                clean, _ = sanitize_filename(fname)
-                if not clean:
-                    clean = "output.docx"
-                out_path = str((Path(folder) / clean).resolve())
-                res = build_word_document(
-                    params.get("content", ""),
-                    out_path,
-                    font_fa=params.get("font_fa", "B Nazanin"),
-                    overwrite=bool(params.get("overwrite", True)),
-                    progress_cb=_cb,
+                target, _, problems, message = self._output_target(
+                    folder or self.get_default_folder(), params.get("filename")
                 )
+                if target is None:
+                    res = {"success": False, "error": message}
+                else:
+                    res = build_word_document(
+                        content, str(target), font_fa=font,
+                        overwrite=overwrite, progress_cb=_cb,
+                    )
                 if res.get("success") and res.get("filepath"):
+                    if problems:
+                        res["warnings"] = [*problems, *res.get("warnings", [])]
                     resolved_fp = str(Path(res["filepath"]).resolve())
                     res["filepath"] = resolved_fp
                     with self._lock:
@@ -935,16 +938,26 @@ class ApiCore:
                     self._task["percent"] = 100
                     self._task["message"] = "پایان"
                     self._task["result"] = res
+                    self._completed_tasks[task_id] = self._task
+                    if len(self._completed_tasks) > 16:
+                        self._completed_tasks.popitem(last=False)
+                    self._task = None
 
-        threading.Thread(
-            target=_run, daemon=True, name=f"mcw-gen-{task_id}"
-        ).start()
+        try:
+            threading.Thread(target=_run, daemon=True, name=f"mcw-gen-{task_id}").start()
+        except RuntimeError:
+            log.exception("generation worker did not start")
+            with self._lock:
+                self._task = None
+            return {"started": False, "error": "شروع پردازش ناموفق بود؛ دوباره تلاش کنید."}
         return {"started": True, "task_id": task_id}
 
     def poll_generation(self, task_id):
         with self._lock:
             t = self._task
             if not t or t["id"] != task_id:
+                t = self._completed_tasks.get(task_id) if isinstance(task_id, str) else None
+            if not t:
                 return {"state": "unknown", "percent": 0, "message": "", "result": None}
             snap = {
                 "state": t["state"],
@@ -973,10 +986,14 @@ class ApiCore:
                 }
             if sys.platform.startswith("win"):
                 os.startfile(str(p))  # type: ignore[attr-defined]
-            elif sys.platform == "darwin":
-                subprocess.Popen(["open", str(p)])
             else:
-                subprocess.Popen(["xdg-open", str(p)])
+                launcher = "open" if sys.platform == "darwin" else "xdg-open"
+                process = subprocess.Popen([launcher, str(p)])
+                try:
+                    if process.wait(timeout=0.5) != 0:
+                        return {"success": False, "error": "سیستم نتوانست فایل را با برنامهٔ پیش‌فرض باز کند."}
+                except subprocess.TimeoutExpired:
+                    pass  # Some desktop launchers remain active while the document is open.
             return {"success": True}
         except FileNotFoundError:
             return {
@@ -1009,7 +1026,8 @@ class Api(ApiCore):
         if not (_HAS_WEBVIEW and self._window is not None):
             return super().select_output_folder()
         try:
-            res = self._window.create_file_dialog(webview.FOLDER_DIALOG)
+            dialog = webview.FileDialog.FOLDER if hasattr(webview, "FileDialog") else webview.FOLDER_DIALOG
+            res = self._window.create_file_dialog(dialog)
             if res:
                 path = res[0] if isinstance(res, (list, tuple)) else res
                 resolved_path = str(Path(str(path)).resolve())
@@ -2170,7 +2188,7 @@ textarea#editor {
 
 <div id="toast-box"></div>
 
-<div class="modal-bg" id="modal-bg" role="dialog" aria-modal="true">
+<div class="modal-bg" id="modal-bg" role="dialog" aria-modal="true" aria-labelledby="modal-title" aria-describedby="modal-body">
   <div class="modal">
     <h3 id="modal-title"></h3>
     <p id="modal-body"></p>
@@ -2192,13 +2210,15 @@ const S = {
   caps: null, task: null, pollTimer: null, busy: false, genLock: false,
   lastFile: "", draftTimer: null, previewTimer: null, syncLockTimer: null,
   dirMode: LS.get("dir", "auto"),
-  syncScroll: LS.get("syncScroll", true),
+  syncScroll: LS.get("syncScroll", true) !== false,
   viewMode: LS.get("viewMode", "split"),
   splitPct: LS.get("splitPct", 50),
   previewZoom: LS.get("previewZoom", 1),
   theme: LS.get("theme", "light"),
-  settingsCollapsed: LS.get("settingsCollapsed", false),
-  syncing: false, previewSeq: 0, uiHydrated: false, backendInitialized: false
+  settingsCollapsed: LS.get("settingsCollapsed", false) === true,
+  syncing: false, previewSeq: 0, previewRunning: false, pendingPreview: null,
+  previewBlocks: [], activePreviewBlock: null, lineStarts: [0], gutterLineCount: 0, fontSeq: 0,
+  uiHydrated: false, backendInitialized: false
 };
 const $ = (id) => document.getElementById(id);
 const ed = () => $("editor");
@@ -2233,17 +2253,28 @@ const _SAFE_MATHML_TAGS = new Set([
   "mstyle", "mpadded", "mphantom", "mfenced", "menclose",
   "mmultiscripts", "mprescripts", "none", "semantics"
 ]);
-const _BLOCKED_TAGS = new Set([
-  "SCRIPT", "STYLE", "IFRAME", "OBJECT", "EMBED", "APPLET",
-  "LINK", "META", "BASE", "FORM", "INPUT", "BUTTON", "TEXTAREA", "SELECT", "SVG"
+const _SAFE_HTML_TAGS = new Set([
+  "div", "p", "span", "h1", "h2", "h3", "h4", "hr", "blockquote", "pre", "code",
+  "strong", "em", "sup", "sub", "ul", "ol", "li", "table", "thead", "tbody",
+  "tr", "th", "td"
 ]);
-const _SAFE_IMG_SRC_RE = /^data:image\/(png|jpeg|jpg|gif|webp|bmp);base64,[A-Za-z0-9+/=\s]+$/i;
-const _SAFE_HREF_RE = /^(https?:|mailto:|#)/i;
-const _DANGEROUS_CSS_RE = /(url\s*\(|expression\s*\(|@import|behavior\s*:|javascript\s*:)/i;
+const _SAFE_HTML_ATTRS = new Set([
+  "class", "dir", "start", "data-line", "data-line-start", "data-line-end",
+  "data-tex", "data-has-mml", "data-math-mode"
+]);
+const _SAFE_MATHML_ATTRS = new Set([
+  "display", "dir", "mathvariant", "mathsize", "mathcolor", "mathbackground",
+  "displaystyle", "scriptlevel", "stretchy", "symmetric", "fence", "separator",
+  "accent", "accentunder", "movablelimits", "largeop", "form", "lspace", "rspace",
+  "minsize", "maxsize", "linethickness", "width", "height", "depth", "voffset",
+  "columnalign", "rowalign", "columnspacing", "rowspacing", "columnspan", "rowspan",
+  "columnlines", "rowlines", "frame", "framespacing", "notation", "open", "close",
+  "separators", "align"
+]);
 
 function sanitizePreviewHtml(rawHtml){
-  const parser = new DOMParser();
-  const parsed = parser.parseFromString(String(rawHtml || ""), "text/html");
+  const template = document.createElement("template");
+  template.innerHTML = String(rawHtml || "");
   const frag = document.createDocumentFragment();
 
   function cleanNode(node){
@@ -2251,33 +2282,19 @@ function sanitizePreviewHtml(rawHtml){
       return document.createTextNode(node.nodeValue || "");
     }
     if (node.nodeType !== Node.ELEMENT_NODE) return null;
-    const isMathNs = node.namespaceURI === _MATHML_NS || node.localName === "math";
-    const localTag = (node.localName || node.tagName).toLowerCase();
-    const tag = node.tagName.toUpperCase();
-
-    if (isMathNs) {
-      if (!_SAFE_MATHML_TAGS.has(localTag)) return null;
-    } else if (_BLOCKED_TAGS.has(tag)) {
-      return null;
-    }
+    const isMathNs = node.namespaceURI === _MATHML_NS;
+    const tag = node.localName;
+    if (!(isMathNs ? _SAFE_MATHML_TAGS : _SAFE_HTML_TAGS).has(tag)) return null;
 
     const copy = isMathNs
-      ? document.createElementNS(_MATHML_NS, localTag)
-      : document.createElement(localTag);
-    for (let i = 0; i < node.attributes.length; i++) {
-      const attr = node.attributes[i];
-      const name = attr.name.toLowerCase();
-      const val = attr.value || "";
-      if (name.startsWith("on") || name === "srcdoc" || name === "formaction") continue;
-      if (name === "href") {
-        if (!_SAFE_HREF_RE.test(val.trim())) continue;
-      } else if (name === "src") {
-        if (tag !== "IMG" || !_SAFE_IMG_SRC_RE.test(val.trim())) continue;
-      } else if (name === "style") {
-        if (_DANGEROUS_CSS_RE.test(val)) continue;
-      }
-      copy.setAttribute(attr.name, val);
+      ? document.createElementNS(_MATHML_NS, tag)
+      : document.createElement(tag);
+    const attrs = isMathNs ? _SAFE_MATHML_ATTRS : _SAFE_HTML_ATTRS;
+    for (const attr of node.attributes) {
+      if (attrs.has(attr.name)) copy.setAttribute(attr.name, attr.value);
     }
+    const badge = !isMathNs && /^\s*--badge:\s*(#[0-9a-f]{6});?\s*$/i.exec(node.getAttribute("style") || "");
+    if (badge) copy.style.setProperty("--badge", badge[1]);
     for (let i = 0; i < node.childNodes.length; i++) {
       const childCopy = cleanNode(node.childNodes[i]);
       if (childCopy) copy.appendChild(childCopy);
@@ -2285,21 +2302,12 @@ function sanitizePreviewHtml(rawHtml){
     return copy;
   }
 
-  const children = parsed.body ? parsed.body.childNodes : [];
+  const children = template.content.childNodes;
   for (let i = 0; i < children.length; i++) {
     const c = cleanNode(children[i]);
     if (c) frag.appendChild(c);
   }
   return frag;
-}
-
-function stripOuterMathDelims(raw){
-  const s = String(raw || "").trim();
-  if (s.length >= 4 && s.startsWith("\\(") && s.endsWith("\\)")) return s.slice(2, -2).trim();
-  if (s.length >= 4 && s.startsWith("\\[") && s.endsWith("\\]")) return s.slice(2, -2).trim();
-  if (s.length >= 4 && s.startsWith("$$") && s.endsWith("$$")) return s.slice(2, -2).trim();
-  if (s.length >= 2 && s.startsWith("$") && s.endsWith("$")) return s.slice(1, -1).trim();
-  return s;
 }
 
 function renderMathNodes(root){
@@ -2309,13 +2317,13 @@ function renderMathNodes(root){
   const hasKatex = Boolean(window.katex && typeof window.katex.render === "function");
   nodes.forEach((node) => {
     const isDisplay = node.classList.contains("omml-display") || node.getAttribute("data-math-mode") === "display";
-    const tex = node.getAttribute("data-tex") || stripOuterMathDelims(node.textContent || "");
-    if (!tex) return;
+    const tex = node.getAttribute("data-tex");
+    if (!tex || node.querySelector(".katex")) return;
     if (hasKatex) {
       try {
         window.katex.render(tex, node, {
           displayMode: isDisplay,
-          throwOnError: false,
+          throwOnError: true,
           strict: false,
           trust: false
         });
@@ -2333,6 +2341,11 @@ function renderMathNodes(root){
 
 function mountPreviewHtml(page, rawHtml){
   page.replaceChildren(sanitizePreviewHtml(rawHtml));
+  S.previewBlocks = Array.from(page.querySelectorAll("[data-line-start], [data-line]"), (node) => {
+    const start = getNodeStartLine(node);
+    return {node, start, end: Number(node.dataset.lineEnd) || start};
+  }).filter((block) => block.start > 0);
+  S.activePreviewBlock = null;
   renderMathNodes(page);
 }
 
@@ -2450,10 +2463,6 @@ function insertAtCursor(text, toastLabel){
     t.setRangeText(text, start, endSel, "end");
     t.dispatchEvent(new Event("input", { bubbles: true }));
   }
-  markDirty(Boolean(t.value.trim()));
-  updateLineNumbers();
-  updateCursorMeta();
-  schedulePreview();
   if (toastLabel) showToast("المان «" + toastLabel + "» در محل مکان‌نما درج شد.");
 }
 
@@ -2465,7 +2474,7 @@ function wrapSelection(prefix, suffix){
   insertAtCursor(prefix + sel + suffix);
 }
 
-const BAD_CHARS = /[<>:"\/\\|?*]/;
+const BAD_CHARS = /[<>:"\/\\|?*\x00-\x1f]/;
 function clientValidateName(){
   const raw = $("fname").value.trim();
   const hint = $("fname-hint");
@@ -2480,7 +2489,7 @@ function clientValidateName(){
     hint.classList.add("err");
     return false;
   }
-  if (raw.length > 120) {
+  if (Array.from(raw.replace(/\.docx$/i, "")).length > 120) {
     hint.textContent = "✖ نام فایل بیش از حد طولانی است";
     hint.classList.add("err");
     return false;
@@ -2493,19 +2502,21 @@ function clientValidateName(){
 
 /* Modal with guaranteed settlement of prior pending Promise (fixes BUG-06) */
 let modalResolve = null;
+let modalPreviousFocus = null;
 function askModal(title, body, okLabel){
-  if (modalResolve) {
-    closeModal(false);
-  }
+  if (modalResolve) return Promise.resolve(false);
   $("modal-title").textContent = title;
   $("modal-body").textContent = body;
   $("modal-ok").textContent = okLabel || "تأیید";
+  modalPreviousFocus = document.activeElement;
   $("modal-bg").classList.add("show");
-  $("modal-ok").focus();
+  $("modal-cancel").focus();
   return new Promise((res) => { modalResolve = res; });
 }
 function closeModal(v){
   $("modal-bg").classList.remove("show");
+  if (modalPreviousFocus) modalPreviousFocus.focus();
+  modalPreviousFocus = null;
   if (modalResolve) { const r = modalResolve; modalResolve = null; r(v); }
 }
 
@@ -2540,13 +2551,15 @@ function renderChips(res){
 }
 
 function schedulePreview(){
-  if (S.previewTimer) clearTimeout(S.previewTimer);
-  const st = $("preview-state");
-  if (st) st.textContent = "در حال تایپ…";
+  ++S.previewSeq;
+  clearTimeout(S.previewTimer);
+  $("preview-state").textContent = "در حال تایپ…";
   S.previewTimer = setTimeout(() => refreshPreview(false), 280);
 }
 
 async function refreshPreview(force){
+  clearTimeout(S.previewTimer);
+  S.previewTimer = null;
   const page = $("word-page");
   const st = $("preview-state");
   const content = ed().value;
@@ -2556,73 +2569,109 @@ async function refreshPreview(force){
   const seq = ++S.previewSeq;
 
   if (!content.trim()) {
-    page.replaceChildren(
-      el("div", "doc-empty", "محیط پیش‌نمایش سند آماده است؛ با تایپ در ویرایشگر یا انتخاب از «المان‌های آماده»، خروجی هماهنگ با Word در این برگه نمایش داده می‌شود.")
-    );
+    S.pendingPreview = null;
+    mountPreviewHtml(page, "");
+    page.appendChild(el("div", "doc-empty", "محیط پیش‌نمایش سند آماده است؛ با تایپ در ویرایشگر یا انتخاب از «المان‌های آماده»، خروجی هماهنگ با Word در این برگه نمایش داده می‌شود."));
     $("chips").textContent = "";
-    if (st) st.textContent = "آماده و هماهنگ";
+    st.textContent = "آماده و هماهنگ";
     return;
   }
-  if (!hasApi()) {
-    if (st) st.textContent = "در انتظار اتصال به هسته…";
+  if (!hasApi() || typeof api().render_preview !== "function") {
+    st.textContent = "پیش‌نمایش به اتصال با هسته نیاز دارد";
     return;
   }
-  if (st) st.textContent = "در حال هماهنگی با موتور Word…";
+  if (S.previewRunning) {
+    S.pendingPreview = {seq, force: Boolean(force || (S.pendingPreview && S.pendingPreview.force))};
+    return;
+  }
+
+  S.previewRunning = true;
+  st.textContent = "در حال هماهنگی با موتور Word…";
   try {
     const res = await api().render_preview(content, font, Boolean(force));
     if (seq !== S.previewSeq) return;
-    mountPreviewHtml(page, (res && res.html) ? res.html : "");
+    if (!res || typeof res.html !== "string") throw new Error("پاسخ پیش‌نمایش نامعتبر است.");
+    mountPreviewHtml(page, res.html);
     renderChips(res);
     highlightActivePreviewBlock();
-    if (st) st.textContent = (res && res.success === false) ? "خطا در پیش‌نمایش" : "آماده و هماهنگ";
+    st.textContent = res.success === false ? "خطا در پیش‌نمایش"
+      : res.fallback ? "پیش‌نمایش ساده" : "آماده و هماهنگ";
   } catch(e) {
     if (seq !== S.previewSeq) return;
-    try {
-      const val = await api().validate_document(content);
-      renderChips(val);
-    } catch(e2) {}
-    if (st) st.textContent = "خطا در ارتباط پیش‌نمایش";
+    st.textContent = "خطا در ارتباط پیش‌نمایش";
+    mountPreviewHtml(page, "");
+    $("chips").textContent = "";
+  } finally {
+    S.previewRunning = false;
+    const pending = S.pendingPreview;
+    S.pendingPreview = null;
+    if (pending && pending.seq === S.previewSeq) refreshPreview(pending.force);
   }
 }
 
 function updateLineNumbers(){
   const t = ed();
-  const n = Math.max(1, t.value.split("\n").length);
+  const text = t.value;
+  const starts = [0];
+  for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) {
+    starts.push(i + 1);
+  }
+  S.lineStarts = starts;
+  const n = starts.length;
   const box = $("line-nums");
-  let out = "";
-  for (let i = 1; i <= n; i++) out += i + (i < n ? "\n" : "");
-  box.textContent = out;
-  box.style.width = (String(n).length > 3 ? 52 : 46) + "px";
-  box.style.flexBasis = box.style.width;
+  if (n !== S.gutterLineCount) {
+    S.gutterLineCount = n;
+    box.textContent = Array.from({length: n}, (_, i) => i + 1).join("\n");
+    box.style.width = Math.max(46, String(n).length * 9 + 12) + "px";
+    box.style.flexBasis = box.style.width;
+  }
+  syncLineNumbers();
+}
+
+function syncLineNumbers(){
+  const t = ed();
+  const box = $("line-nums");
+  const height = t.clientHeight + "px";
+  if (box.style.height !== height) box.style.height = height;
   box.scrollTop = t.scrollTop;
 }
 
+function updateDocumentMeta(){
+  const text = ed().value;
+  const words = text.match(/\S+/g);
+  $("word-count").textContent = (words ? words.length : 0) + " کلمه | " + text.length + " کاراکتر";
+}
+
+function lastIndexMatching(count, predicate){
+  let low = -1, high = count;
+  while (low + 1 < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (predicate(mid)) low = mid;
+    else high = mid;
+  }
+  return low;
+}
+
+function cursorLineIndex(){
+  return lastIndexMatching(S.lineStarts.length, (i) => S.lineStarts[i] <= ed().selectionStart);
+}
+
 function updateCursorMeta(){
-  const t = ed();
-  const pos = t.selectionStart || 0;
-  const before = t.value.slice(0, pos);
-  const line = before.split("\n").length;
-  const col = before.length - before.lastIndexOf("\n");
-  $("cursor-pos").textContent = "Line " + line + ", Column " + col;
-  const txt = t.value.trim();
-  const words = txt ? txt.split(/\s+/).length : 0;
-  $("word-count").textContent = words + " کلمه | " + t.value.length + " کاراکتر";
-  highlightActivePreviewBlock(line);
+  const index = cursorLineIndex();
+  const col = ed().selectionStart - S.lineStarts[index] + 1;
+  $("cursor-pos").textContent = "Line " + (index + 1) + ", Column " + col;
+  highlightActivePreviewBlock(index + 1);
 }
 
 function highlightActivePreviewBlock(currentLine){
-  const page = $("word-page");
-  if (!page) return;
-  const line = currentLine || (ed().value.slice(0, ed().selectionStart || 0).split("\n").length);
-  const nodes = page.querySelectorAll("[data-line-start], [data-line]");
-  let matched = null;
-  nodes.forEach((n) => {
-    n.classList.remove("active-preview-block");
-    const s = parseInt(n.getAttribute("data-line-start") || n.getAttribute("data-line") || "0", 10) || 0;
-    const e = parseInt(n.getAttribute("data-line-end") || String(s), 10) || s;
-    if (s > 0 && line >= s && line <= e) matched = n;
-  });
+  const line = currentLine || cursorLineIndex() + 1;
+  const index = lastIndexMatching(S.previewBlocks.length, (i) => S.previewBlocks[i].start <= line);
+  const block = S.previewBlocks[index];
+  const matched = block && line <= block.end ? block.node : null;
+  if (matched === S.activePreviewBlock) return;
+  if (S.activePreviewBlock) S.activePreviewBlock.classList.remove("active-preview-block");
   if (matched) matched.classList.add("active-preview-block");
+  S.activePreviewBlock = matched;
 }
 
 /* Whitelisted viewMode hydration (fixes BUG-12) */
@@ -2646,7 +2695,6 @@ function applyViewMode(mode){
 
 function applySplitPct(pct){
   S.splitPct = Math.max(20, Math.min(80, Number(pct) || 50));
-  LS.set("splitPct", S.splitPct);
   $("pane-editor").style.width = S.splitPct + "%";
 }
 
@@ -2691,16 +2739,16 @@ function gotoEditorLine(line, focusEditor){
     applyViewMode("split");
   }
   const t = ed();
-  const lines = t.value.split("\n");
-  const idx = Math.max(0, Math.min(lines.length, line) - 1);
+  const starts = S.lineStarts;
+  const idx = Math.max(0, Math.min(starts.length, line) - 1);
   const cs = getComputedStyle(t);
   const lh = parseFloat(cs.lineHeight) || 24;
   const padTop = parseFloat(cs.paddingTop) || 12;
   if (focusEditor !== false) {
-    let off = 0;
-    for (let i = 0; i < idx; i++) off += lines[i].length + 1;
+    const start = starts[idx];
+    const end = idx + 1 < starts.length ? starts[idx + 1] - 1 : t.value.length;
     t.focus();
-    t.setSelectionRange(off, off + (lines[idx] ? lines[idx].length : 0));
+    t.setSelectionRange(start, end);
     t.scrollTop = Math.max(0, padTop + idx * lh - t.clientHeight / 3);
     updateCursorMeta();
   } else {
@@ -2710,39 +2758,29 @@ function gotoEditorLine(line, focusEditor){
 }
 
 function syncPreviewToEditor(){
-  if (!S.syncScroll || S.syncing) return;
-  lockSyncTemporarily();
+  if (!S.syncScroll || S.syncing || S.viewMode !== "split") return;
   const line = firstVisibleLine();
   const vp = $("preview-viewport");
-  const nodes = $("word-page").querySelectorAll("[data-line-start], [data-line]");
-  let best = null;
-  nodes.forEach((n) => {
-    const s = getNodeStartLine(n);
-    if (s > 0 && s <= line) best = n;
-  });
-  if (best) {
+  const index = lastIndexMatching(S.previewBlocks.length, (i) => S.previewBlocks[i].start <= line);
+  const block = S.previewBlocks[index];
+  if (block) {
+    lockSyncTemporarily();
     const vpRect = vp.getBoundingClientRect();
-    const bRect = best.getBoundingClientRect();
+    const bRect = block.node.getBoundingClientRect();
     const targetTop = vp.scrollTop + (bRect.top - vpRect.top) - 20;
     vp.scrollTop = Math.max(0, targetTop);
   }
 }
 
 function syncEditorToPreview(){
-  if (!S.syncScroll || S.syncing) return;
+  if (!S.syncScroll || S.syncing || S.viewMode !== "split" || !S.previewBlocks.length) return;
   lockSyncTemporarily();
   const vp = $("preview-viewport");
-  const vpRect = vp.getBoundingClientRect();
-  const nodes = Array.from($("word-page").querySelectorAll("[data-line-start], [data-line]"));
-  if (!nodes.length) return;
-  let target = nodes[0];
-  for (let i = 0; i < nodes.length; i++) {
-    const r = nodes[i].getBoundingClientRect();
-    if (r.top <= vpRect.top + 36) target = nodes[i];
-    else break;
-  }
-  const targetLine = getNodeStartLine(target);
-  if (targetLine > 0) gotoEditorLine(targetLine, false);
+  const threshold = vp.getBoundingClientRect().top + 36;
+  const index = lastIndexMatching(S.previewBlocks.length, (i) =>
+    S.previewBlocks[i].node.getBoundingClientRect().top <= threshold
+  );
+  gotoEditorLine(S.previewBlocks[Math.max(0, index)].start, false);
 }
 
 function setBusy(on){
@@ -2762,8 +2800,8 @@ function setBusy(on){
 }
 
 /* Re-entrancy safe, non-recursive generate() (fixes BUG-06) */
-async function generate(overwrite){
-  if (S.busy || S.genLock) return;
+async function generate(){
+  if (S.busy || S.genLock || modalResolve) return;
   if (!hasApi()) {
     setStatus("err", (st) => st.appendChild(el("div", "title", "ارتباط با هستهٔ پایتون هنوز برقرار نشده است.")));
     return;
@@ -2782,7 +2820,8 @@ async function generate(overwrite){
   let handedOffToPoll = false;
   const folder = $("folder").value || LS.get("folder", "");
   const fname = $("fname").value.trim() || "output";
-  let doOverwrite = Boolean(overwrite);
+  const font = $("font_fa").value;
+  let doOverwrite = false;
 
   try {
     const chk = await api().check_target(folder, fname);
@@ -2793,13 +2832,13 @@ async function generate(overwrite){
       });
       return;
     }
-    if (chk.exists && !doOverwrite) {
+    if (chk.exists) {
       const yes = await askModal(
         "فایل همنام وجود دارد",
         "فایلی با نام «" + chk.sanitized + "» در پوشهٔ مقصد وجود دارد. جایگزین شود؟",
         "جایگزینی کن"
       );
-      if (!yes) { statusReady(); return; }
+      if (!yes) return;
       doOverwrite = true;
     }
 
@@ -2807,7 +2846,7 @@ async function generate(overwrite){
     setStatus("info", (st) => st.appendChild(el("div", "title", "در حال پردازش محتوا و تولید سند Word…")));
     const started = await api().start_generation({
       filename: fname, folder: folder, content: content,
-      font_fa: $("font_fa").value, overwrite: doOverwrite
+      font_fa: font, overwrite: doOverwrite
     });
     if (!started || !started.started) {
       setBusy(false);
@@ -2816,7 +2855,7 @@ async function generate(overwrite){
     }
     S.task = started.task_id;
     handedOffToPoll = true;
-    pollLoop(started.task_id);
+    pollLoop(started.task_id, content);
   } catch (e) {
     setBusy(false);
     setStatus("err", (st) => st.appendChild(el("div", "title", "خطای ارتباط با هستهٔ پایتون: " + e)));
@@ -2826,7 +2865,9 @@ async function generate(overwrite){
 }
 
 /* Sequential setTimeout polling — zero overlapping IPC calls (fixes BUG-08) */
-function pollLoop(taskId){
+function pollLoop(taskId, savedContent){
+  let failures = 0;
+  let lastProgress = null;
   if (S.pollTimer) { clearTimeout(S.pollTimer); S.pollTimer = null; }
 
   async function pollStep(){
@@ -2834,21 +2875,31 @@ function pollLoop(taskId){
     try {
       const snap = await api().poll_generation(taskId);
       if (S.task !== taskId) return;
+      failures = 0;
       if (snap && snap.state === "running") {
         $("pfill").style.width = (snap.percent || 0) + "%";
-        setStatus("info", (st) => {
+        if (snap.message !== lastProgress) setStatus("info", (st) => {
           st.appendChild(el("div", "title", "در حال پردازش محتوا و تولید سند Word…"));
           st.appendChild(el("div", "", snap.message || ""));
         });
+        lastProgress = snap.message;
         S.pollTimer = setTimeout(pollStep, 240);
         return;
       }
+      S.task = null;
       S.pollTimer = null;
       S.genLock = false;
       setBusy(false);
-      renderResult((snap && snap.result) || {});
+      renderResult(snap && snap.state === "done" ? snap.result : {
+        error: "نتیجهٔ این عملیات دیگر در دسترس نیست."
+      }, savedContent);
     } catch (e) {
       if (S.task !== taskId) return;
+      if (++failures <= 3) {
+        S.pollTimer = setTimeout(pollStep, 500 * failures);
+        return;
+      }
+      S.task = null;
       S.pollTimer = null;
       S.genLock = false;
       setBusy(false);
@@ -2889,14 +2940,17 @@ function appendDiagList(container, heading, items){
 }
 
 /* Complete diagnostic list rendering + stale #btn-open reset (fixes BUG-02) */
-function renderResult(res){
+function renderResult(res, savedContent){
   const btnOpen = $("btn-open");
   if (!res || !res.success) {
     resetLastFile();
-    if (res && res.needs_confirmation) { generate(false); return; }
     setStatus("err", (st) => {
       st.appendChild(el("div", "title", "خطا در ساخت فایل: " + ((res && res.error) || "خطای ناشناخته در بک‌اند")));
-      if (res && res.error_hint) st.appendChild(el("div", "", "راهکار: " + res.error_hint));
+      if (res && res.needs_confirmation) {
+        st.appendChild(el("div", "", "برای بررسی دوبارهٔ مقصد و تأیید جایگزینی، دکمهٔ تولید را بزنید."));
+      } else if (res && res.error_hint) {
+        st.appendChild(el("div", "", "راهکار: " + res.error_hint));
+      }
       appendDiagList(st, "جزئیات خطاها", res && res.errors);
     });
     return;
@@ -2916,7 +2970,7 @@ function renderResult(res){
     appendDiagList(st, "هشدارها", warns);
     appendDiagList(st, "بلوک‌های پشتیبانی‌نشده", unsup);
   });
-  markDirty(false);
+  if (ed().value === savedContent) markDirty(false);
 }
 
 async function openLast(){
@@ -2931,20 +2985,34 @@ async function openLast(){
   }
 }
 
+let dirtyReport = Promise.resolve();
+function reportDirty(flag){
+  dirtyReport = dirtyReport.then(() => api().set_dirty(flag)).catch(() => {});
+}
+
 function markDirty(v){
   const flag = Boolean(v);
-  window.__mcwDirty = flag;
-  try { if (hasApi()) api().set_dirty(flag); } catch(e) {}
-  if (!flag) { try { localStorage.removeItem("mcw.draft"); } catch(e) {} }
+  if (window.__mcwDirty !== flag) {
+    window.__mcwDirty = flag;
+    if (hasApi()) reportDirty(flag);
+  }
+  if (!flag) {
+    clearTimeout(S.draftTimer);
+    try { localStorage.removeItem("mcw.draft"); } catch(e) {}
+  }
+}
+function saveDraft(){
+  clearTimeout(S.draftTimer);
+  if (window.__mcwDirty && ed().value.trim()) {
+    LS.set("draft", { content: ed().value, ts: Date.now() });
+  }
 }
 function scheduleDraft(){
-  if (S.draftTimer) clearTimeout(S.draftTimer);
-  S.draftTimer = setTimeout(() => {
-    if (window.__mcwDirty && ed().value.trim()) {
-      LS.set("draft", { content: ed().value, ts: Date.now() });
-    }
-  }, 700);
+  clearTimeout(S.draftTimer);
+  S.draftTimer = setTimeout(saveDraft, 700);
 }
+window.addEventListener("pagehide", saveDraft);
+document.addEventListener("visibilitychange", () => { if (document.hidden) saveDraft(); });
 window.mcwConfirmClose = function(){
   if (!window.__mcwDirty) return true;
   return confirm("تغییرات ذخیره‌نشده دارید. برنامه بسته شود؟");
@@ -2953,22 +3021,22 @@ window.mcwConfirmClose = function(){
 async function checkFont(){
   if (!hasApi()) return;
   const hint = $("font-hint");
+  const seq = ++S.fontSeq;
+  const font = $("font_fa").value;
+  let installed = null;
   try {
-    const res = await api().check_fonts([$("font_fa").value]);
-    if (res && res[0]) {
-      if (res[0].installed === false) {
-        hint.className = "hint-badge warn";
-        hint.textContent = "⚠ این فونت روی ویندوز یافت نشد (جایگزین خودکار)";
-      } else if (res[0].installed === true) {
-        hint.className = "hint-badge ok";
-        hint.textContent = "✓ فونت روی سیستم نصب است";
-      } else {
-        hint.className = "hint-badge";
-        hint.textContent = "ℹ وضعیت نصب فونت بررسی نشد";
-      }
-    }
-  } catch(e) {
-    hint.className = "hint-badge";
+    const res = await api().check_fonts([font]);
+    if (res && res[0]) installed = res[0].installed;
+  } catch(e) {}
+  if (seq !== S.fontSeq) return;
+  hint.className = "hint-badge";
+  if (installed === false) {
+    hint.classList.add("warn");
+    hint.textContent = "⚠ این فونت روی سیستم یافت نشد (جایگزین خودکار)";
+  } else if (installed === true) {
+    hint.classList.add("ok");
+    hint.textContent = "✓ فونت روی سیستم نصب است";
+  } else {
     hint.textContent = "ℹ وضعیت نصب فونت بررسی نشد";
   }
 }
@@ -2978,9 +3046,8 @@ function applyDir(mode){
   const chosen = valid.includes(mode) ? mode : "auto";
   S.dirMode = chosen;
   const t = ed();
-  if (chosen === "rtl") { t.style.direction = "rtl"; }
-  else if (chosen === "ltr") { t.style.direction = "ltr"; }
-  else { t.style.direction = ""; t.setAttribute("dir", "auto"); }
+  t.dir = chosen;
+  t.style.unicodeBidi = chosen === "auto" ? "" : "normal";
   const lbl = { auto: "خودکار", rtl: "راست‌به‌چپ", ltr: "چپ‌به‌راست" }[chosen] || "خودکار";
   $("btn-dir").textContent = "جهت: " + lbl;
 }
@@ -2993,29 +3060,33 @@ function hydrateLocalUi(){
   applyTheme(S.theme);
   toggleSettingsPanel(Boolean(S.settingsCollapsed));
 
-  const st = LS.get("settings", {});
-  const savedFolder = st.folder || LS.get("folder", "");
-  if (st.fname) $("fname").value = st.fname;
-  if (st.font) $("font_fa").value = st.font;
-  if (savedFolder) $("folder").value = savedFolder;
+  const st = LS.get("settings", {}) || {};
+  const savedFolder = typeof st.folder === "string" ? st.folder : LS.get("folder", "");
+  if (typeof st.fname === "string") $("fname").value = st.fname;
+  if (Array.from($("font_fa").options).some((option) => option.value === st.font)) {
+    $("font_fa").value = st.font;
+  }
+  if (typeof savedFolder === "string") $("folder").value = savedFolder;
 
   clientValidateName();
   applyDir(S.dirMode);
   applyViewMode(S.viewMode);
   applySplitPct(S.splitPct);
-  $("preview-zoom").value = String(S.previewZoom);
   applyZoom(S.previewZoom);
+  $("preview-zoom").value = String(S.previewZoom);
   $("btn-sync-scroll").classList.toggle("active", Boolean(S.syncScroll));
   $("btn-sync-scroll").textContent = S.syncScroll ? "⇅ اسکرول هماهنگ: فعال" : "⇅ اسکرول هماهنگ: خاموش";
   $("ed-tab-name").textContent = (($("fname").value || "document").trim() || "document") + ".md";
 
   const draft = LS.get("draft", null);
-  if (draft && draft.content && !ed().value) {
+  if (draft && typeof draft.content === "string" && draft.content.trim() && !ed().value) {
     ed().value = draft.content;
     markDirty(true);
     setStatus("info", (stEl) => {
       stEl.appendChild(el("div", "title", "پیش‌نویس قبلی بازیابی شد."));
-      stEl.appendChild(el("div", "", "آخرین ویرایش: " + new Date(draft.ts).toLocaleString("fa-IR")));
+      if (Number.isFinite(draft.ts)) {
+        stEl.appendChild(el("div", "", "آخرین ویرایش: " + new Date(draft.ts).toLocaleString("fa-IR")));
+      }
     });
   } else {
     statusReady();
@@ -3023,6 +3094,8 @@ function hydrateLocalUi(){
 
   updateLineNumbers();
   updateCursorMeta();
+  updateDocumentMeta();
+  if (!ed().value.trim()) refreshPreview(false);
 }
 
 /* Backend RPC initialization — runs when pywebviewready fires */
@@ -3032,7 +3105,7 @@ async function initBackend(){
   hydrateLocalUi();
 
   if (window.__mcwDirty) {
-    try { api().set_dirty(true); } catch(e) {}
+    reportDirty(true);
   }
 
   try {
@@ -3047,7 +3120,7 @@ async function initBackend(){
     });
   } catch(e) {}
 
-  if (!$("folder").value) {
+  if (window.__MCW_PREVIEW || !$("folder").value) {
     try { $("folder").value = await api().get_default_folder(); } catch(e) { $("folder").value = ""; }
   }
   saveSettings();
@@ -3107,8 +3180,9 @@ async function copyTextReliably(text){
       return true;
     } catch(e) {}
   }
+  const ta = document.createElement("textarea");
+  const previous = document.activeElement;
   try {
-    const ta = document.createElement("textarea");
     ta.value = text;
     ta.style.position = "fixed";
     ta.style.opacity = "0";
@@ -3117,9 +3191,11 @@ async function copyTextReliably(text){
     ta.focus();
     ta.select();
     const ok = document.execCommand && document.execCommand("copy");
-    ta.remove();
     if (ok) return true;
-  } catch(e) {}
+  } catch(e) {} finally {
+    ta.remove();
+    if (previous) previous.focus();
+  }
   if (hasApi() && typeof api().copy_to_clipboard === "function") {
     try {
       const r = await api().copy_to_clipboard(text);
@@ -3132,6 +3208,7 @@ async function copyTextReliably(text){
 document.addEventListener("DOMContentLoaded", () => {
   hydrateLocalUi();
   if (hasApi()) initBackend();
+  if (window.ResizeObserver) new ResizeObserver(syncLineNumbers).observe(ed());
 
   const themeDropdown = $("theme-dropdown");
   $("theme-btn-toggle").addEventListener("click", (e) => {
@@ -3192,10 +3269,8 @@ document.addEventListener("DOMContentLoaded", () => {
       if (!yes) return;
     }
     ed().value = "";
+    ed().dispatchEvent(new Event("input", { bubbles: true }));
     resetLastFile();
-    markDirty(false);
-    updateLineNumbers();
-    updateCursorMeta();
     refreshPreview(false);
     statusReady();
     ed().focus();
@@ -3207,9 +3282,7 @@ document.addEventListener("DOMContentLoaded", () => {
       if (!yes) return;
     }
     ed().value = SAMPLE_FULL_DOC;
-    markDirty(true);
-    updateLineNumbers();
-    updateCursorMeta();
+    ed().dispatchEvent(new Event("input", { bubbles: true }));
     refreshPreview(false);
     showToast("سند نمونه کامل بارگذاری شد.");
     ed().focus();
@@ -3218,10 +3291,7 @@ document.addEventListener("DOMContentLoaded", () => {
   $("mode-split").addEventListener("click", () => applyViewMode("split"));
   $("mode-editor").addEventListener("click", () => applyViewMode("editor"));
   $("mode-preview").addEventListener("click", () => applyViewMode("preview"));
-  $("btn-refresh-preview").addEventListener("click", () => {
-    refreshPreview(true);
-    showToast("پیش‌نمایش به‌صورت کامل بازخوانی شد.");
-  });
+  $("btn-refresh-preview").addEventListener("click", () => refreshPreview(true));
   $("preview-zoom").addEventListener("change", () => applyZoom($("preview-zoom").value));
 
   $("btn-sync-scroll").addEventListener("click", () => {
@@ -3251,6 +3321,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const stopDragging = () => {
       if (!dragging) return;
       dragging = false;
+      LS.set("splitPct", S.splitPct);
       gutter.classList.remove("dragging");
       document.body.classList.remove("is-dragging");
     };
@@ -3278,7 +3349,7 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   })();
 
-  $("btn-gen").addEventListener("click", () => generate(false));
+  $("btn-gen").addEventListener("click", generate);
   $("btn-open").addEventListener("click", openLast);
 
   $("btn-copy-folder").addEventListener("click", async () => {
@@ -3303,7 +3374,9 @@ document.addEventListener("DOMContentLoaded", () => {
         $("folder-hint").className = "hint-badge err";
         $("folder-hint").textContent = r.error;
       }
-    } catch(e) {}
+    } catch(e) {
+      showToast("انتخاب پوشه ناموفق بود.", true);
+    }
   });
 
   $("fname").addEventListener("input", () => {
@@ -3326,10 +3399,11 @@ document.addEventListener("DOMContentLoaded", () => {
     schedulePreview();
     updateLineNumbers();
     updateCursorMeta();
+    updateDocumentMeta();
   });
 
   ed().addEventListener("scroll", () => {
-    $("line-nums").scrollTop = ed().scrollTop;
+    syncLineNumbers();
     syncPreviewToEditor();
   });
 
@@ -3337,7 +3411,8 @@ document.addEventListener("DOMContentLoaded", () => {
   ed().addEventListener("click", updateCursorMeta);
 
   ed().addEventListener("keydown", (ev) => {
-    if (ev.key === "Tab") {
+    if (ev.isComposing || modalResolve) return;
+    if (ev.key === "Tab" && !ev.shiftKey && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
       ev.preventDefault();
       insertAtCursor("  ");
       return;
@@ -3368,7 +3443,14 @@ document.addEventListener("DOMContentLoaded", () => {
       themeDropdown.classList.remove("show");
       return;
     }
-    if (modalOpen) return;
+    if (modalOpen) {
+      if (ev.key === "Tab") {
+        ev.preventDefault();
+        (document.activeElement === $("modal-ok") ? $("modal-cancel") : $("modal-ok")).focus();
+      }
+      return;
+    }
+    if (ev.isComposing) return;
 
     if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "k") {
       ev.preventDefault();
@@ -3377,7 +3459,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s") {
       ev.preventDefault();
-      generate(false);
+      generate();
     }
   });
 
