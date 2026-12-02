@@ -1,0 +1,4074 @@
+# -*- coding: utf-8 -*-
+"""
+============================================================================
+موتور رندر نمودار — Chart Rendering Engine  (engine_plots_3d.py)
+نسخه 3.0.0 — بازسازی کامل، یکپارچه و دیباگ‌شده (هسته v2 + ارتقاهای v3)
+============================================================================
+این فایل، جایگزین نهایی و سالمِ هر دو نسخه قبلی (v2.0.0 و پیش‌نویس به‌هم‌ریخته v3)
+است. تمام خرابی‌های نگارشی پیش‌نویس (شناسه‌های **init**/*، رجکس‌های شکسته،
+b"\x89PNG..." چندخطی، _png_size بدون برش بایت، توابع گم‌شده و ...) رفع شده و
+خروجی با خودآزمایی واقعی (گالری دمو) اعتبارسنجی می‌شود.
+
+بخش‌ها:
+ 1) هسته ریاضی امن: توکنایزر + پارسر بازگشتی + عبارت کامپایل‌شده (بدون eval)
+ 2) پیش‌پردازنده LaTeX (\frac, \sqrt, \pi, ضرب ضمنی، یونیکد) + قالب‌بندی متن
+    فارسی (arabic-reshaper + python-bidi) + رندر ریاضی سبک با tspan
+ 3) بوم SVG (escape خودکار، فلش، halo، کادر برچسب، clip)
+ 4) شطرنجی‌سازی SVG→PNG با DPI واقعی: PyMuPDF → resvg_py → cairosvg → rsvg-convert
+ 5) حل‌کننده ضدتداخل برچسب‌ها (دفع تکرارشونده) + برچسب درون‌منحنی
+ 6) رندرر 2بعدی PGFPlots: مجانب فرد/زوج/مرز دامنه، مقیاس مقاوم، log، پارامتری،
+    مختصات/جدول، محورهای مرکزی، legend، خطوط مرجع
+ 7) منحنی قطبی با تشخیص خودکار دوره گویا (sin(2.4θ) → 10π)
+ 8) چندپنلی همگام (plot-multi) و محورهای مایل (plot-oblique)
+ 9) سه‌بعدی: صریح/پارامتری/منحنی + ضمنی F(x,y,z)=0 با Kuhn Marching Tetrahedra،
+    الگوریتم نقاش، سایه‌روزی لامبرت، colormap، colorbar، جعبه محورها، equal-aspect
+10) فلوچارت Mermaid/DOT + ماشین حالت Mealy/Moore (FSM): حالت اولیه/پذیرنده،
+    یال‌های رفت‌وبرگشت تفکیک‌شده، حلقه خودی چسبیده به گره، ادغام برچسب یال‌ها
+11) اجرای Matplotlib: غیرفعال به‌صورت پیش‌فرض (opt-in)، ممیزی AST، قفل سراسری،
+    حالت subprocess ایزوله با timeout، پشتیبانی OO Figure
+12) دیسپچر هوشمند + کارت خطای گرافیکی (هرگز crash نمی‌کند)
+
+API سازگار عقب‌رو 100%:
+  Diagram3DEngine.render_pgfplots_2d / render_3d_surface / render_flowchart_mermaid
+  Diagram3DEngine.render_python_matplotlib / render_any_plot_or_3d
+  PlotAnd3DEngine (نام مستعار)، safe_eval، SAFE_FUNCTIONS
+API جدید v3:
+  render_polar / render_multi_panel / render_oblique / render_implicit_3d / render_fsm
+  render(code, block_tag) → RenderResult
+
+وابستگی‌ها: PyMuPDF (اصلی)؛ matplotlib+numpy (اختیاری، بخش 11)؛
+arabic-reshaper+python-bidi (اختیاری، متن فارسی)؛ resvg_py/cairosvg/rsvg-convert
+(اختیاری، fallback شطرنجی‌سازی).
+============================================================================
+"""
+from __future__ import annotations
+
+import ast
+import builtins as _builtins
+import collections
+import fractions
+import importlib
+import io
+import json
+import logging
+import math
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import textwrap
+import threading
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+__version__ = "3.0.0"
+__all__ = [
+    "Diagram3DEngine", "PlotAnd3DEngine", "safe_eval", "SAFE_FUNCTIONS",
+    "compile_expression", "CompiledExpression", "RenderResult", "render",
+    "RenderError", "EvalError", "SecurityError", "RasterizationError",
+    "svg_to_png", "classify_code",
+    "render_plot2d", "render_polar", "render_surface3d", "render_flowchart",
+    "run_matplotlib",
+    "build_plot2d_svg", "build_polar_svg", "build_multi_panel_svg",
+    "build_oblique_svg", "build_3d_svg", "build_flowchart_svg",
+    "__version__",
+]
+
+logger = logging.getLogger("chart_engine")
+if not logger.handlers:
+    logger.addHandler(logging.NullHandler())
+
+# ----------------------------------------------------------------------------
+# واردات اختیاری (هرگز در زمان import crash نمی‌کنیم)
+# ----------------------------------------------------------------------------
+def _try_import(*names: str):
+    for n in names:
+        try:
+            return importlib.import_module(n)
+        except Exception:
+            continue
+    return None
+
+pymupdf = _try_import("pymupdf", "fitz")
+resvg_py = _try_import("resvg_py")
+cairosvg = _try_import("cairosvg")
+_ar_shaper = _try_import("arabic_reshaper")
+_bidi_algo = _try_import("bidi.algorithm")
+_GET_DISPLAY: Optional[Callable[[str], str]] = getattr(_bidi_algo, "get_display", None)
+
+# ----------------------------------------------------------------------------
+# ابزارهای متن: escape، تشخیص RTL، شکل‌دهی فارسی، ریاضی سبک
+# ----------------------------------------------------------------------------
+_RTL_RE = re.compile(
+    "[\u0590-\u05FF\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF"
+    "\uFB50-\uFDFF\uFE70-\uFEFF]"
+)
+
+
+def has_rtl(text: Any) -> bool:
+    return bool(_RTL_RE.search(str(text)))
+
+
+def shape_text(text: Any) -> str:
+    """متن فارسی/عربی را برای رندررهای SVG بدون shaping آماده می‌کند."""
+    s = str(text)
+    if not has_rtl(s):
+        return s
+    if _ar_shaper is not None and _GET_DISPLAY is not None:
+        try:
+            return _GET_DISPLAY(_ar_shaper.reshape(s))
+        except Exception:
+            logger.debug("shaping failed for %r", s, exc_info=True)
+    return s
+
+
+def xesc(text: Any) -> str:
+    """escape امن XML."""
+    return (str(text).replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace('"', "&quot;"))
+
+
+def _strip_tex_line_comments(code: str) -> str:
+    """حذف توضیحات % در LaTeX (با احترام به \% escape شده)."""
+    out: List[str] = []
+    for ln in str(code).splitlines():
+        bs, cut = 0, len(ln)
+        for i, ch in enumerate(ln):
+            if ch == "\\":
+                bs += 1
+                continue
+            if ch == "%" and bs % 2 == 0:
+                cut = i
+                break
+            bs = 0
+        out.append(ln[:cut])
+    return "\n".join(out)
+
+
+_MATH_CMD_MAP = {
+    "pi": "π", "theta": "θ", "alpha": "α", "beta": "β", "gamma": "γ",
+    "delta": "δ", "phi": "φ", "varphi": "φ", "lambda": "λ", "mu": "μ",
+    "nu": "ν", "xi": "ξ", "rho": "ρ", "sigma": "σ", "tau": "τ", "chi": "χ",
+    "psi": "ψ", "omega": "ω", "Delta": "Δ", "Omega": "Ω", "Sigma": "Σ",
+    "cdot": "·", "times": "×", "div": "÷", "pm": "±", "mp": "∓",
+    "infty": "∞", "leq": "≤", "geq": "≥", "neq": "≠", "approx": "≈",
+    "propto": "∝", "degree": "°",
+    "ln": "ln", "log": "log", "sin": "sin", "cos": "cos", "tan": "tan",
+    "exp": "exp", "min": "min", "max": "max",
+    "left": "", "right": "", "quad": "  ", "qquad": "    ",
+}
+
+
+def _math_plain(s: Any) -> str:
+    """تبدیل نمادهای رایج LaTeX در «برچسب» به یونیکد (بدون تفسیر ریاضی)."""
+    s = str(s)
+    s = re.sub(r"\\sqrt\s*\{([^{}]*)\}", r"√(\1)", s)
+    s = re.sub(r"\\(?:d|t)?frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}", r"(\1)/(\2)", s)
+    s = re.sub(r"\\([A-Za-z]+)", lambda m: _MATH_CMD_MAP.get(m.group(1), m.group(1)), s)
+    s = re.sub(r"\\[,;:! ]", " ", s)
+    s = s.replace("$", "").replace("\\%", "%").replace("\\", "")
+    return s
+
+
+def _visible_text_len(s: Any) -> int:
+    """طول تقریبی «متن قابل‌مشاهده» برای تخمین عرض کادرها/legend."""
+    t = _math_plain(s)
+    t = re.sub(r"[{}^_]", "", t)
+    return max(1, len(t))
+
+
+def format_svg_math_tspan(s: Any, size: float = 11.0) -> str:
+    """رندر ریاضی سبک: توان/زیرنویس با tspan (dy عددی، سازگار با MuPDF/Cairo).
+
+    پشتیبانی: ^{...}، ^c، _{...}، _c، نمادهای یونیکد _math_plain، متن فارسی.
+    خروجی، XML داخلیِ معتبر برای <text> است (escape شده).
+    """
+    src = _math_plain(s)
+    segs: List[Tuple[str, float, float]] = []   # (text, dy, font_size)
+    buf: List[str] = []
+    pending = 0.0
+
+    def flush(dy: float = 0.0) -> None:
+        nonlocal pending
+        if buf:
+            segs.append(("".join(buf), dy, size))
+            buf.clear()
+        elif abs(dy) > 1e-9:
+            segs.append(("", dy, size))
+        pending = 0.0
+
+    i, n = 0, len(src)
+    while i < n:
+        ch = src[i]
+        if ch in "^_" and i + 1 < n:
+            j = i + 1
+            if src[j] == "{":
+                try:
+                    grp, j2 = _match_brace(src, j)
+                except EvalError:
+                    buf.append(ch)
+                    i += 1
+                    continue
+            else:
+                grp, j2 = src[j], j + 1
+            flush(pending)
+            d = -0.40 * size if ch == "^" else 0.28 * size
+            segs.append((grp, d, size * 0.72))
+            pending = -d
+            i = j2
+            continue
+        if ch in "{}":
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    flush(pending)
+
+    out: List[str] = []
+    for text, dy, fs in segs:
+        if not text and abs(dy) < 1e-9:
+            continue
+        esc = xesc(shape_text(text))
+        attrs = ""
+        if abs(dy) > 1e-9:
+            attrs += f' dy="{dy:.1f}"'
+        if abs(fs - size) > 1e-9:
+            attrs += f' font-size="{fs:.1f}"'
+        out.append(f"<tspan{attrs}>{esc}</tspan>" if attrs else esc)
+    return "".join(out) or xesc(shape_text(s))
+
+
+# ----------------------------------------------------------------------------
+# خطاهای دامنه
+# ----------------------------------------------------------------------------
+class EvalError(ValueError):
+    """خطای عمومی ارزیابی عبارت ریاضی."""
+
+
+class RenderError(RuntimeError):
+    """خطای سطح رندر (پیام فارسی قابل‌نمایش در کارت خطا)."""
+
+
+class SecurityError(RenderError):
+    """خطای سیاست امنیتی (سندباکس پایتون)."""
+
+
+class RasterizationError(RenderError):
+    """خطای شطرنجی‌سازی SVG→PNG."""
+
+
+# ----------------------------------------------------------------------------
+# جدول توابع/ثابت‌ها با بررسی تعداد آرگومان
+# ----------------------------------------------------------------------------
+def _sign(x: float) -> float:
+    return math.copysign(1.0, x) if x else 0.0
+
+
+def _sinc(x: float) -> float:
+    return 1.0 if x == 0.0 else math.sin(x) / x
+
+
+def _log_n(x: float, base: float = math.e) -> float:
+    return math.log(x, base)
+
+
+def _sec(x: float) -> float:
+    c = math.cos(x)
+    if c == 0.0:
+        raise ZeroDivisionError()
+    return 1.0 / c
+
+
+def _csc(x: float) -> float:
+    s = math.sin(x)
+    if s == 0.0:
+        raise ZeroDivisionError()
+    return 1.0 / s
+
+
+def _cot(x: float) -> float:
+    t = math.tan(x)
+    if t == 0.0:
+        raise ZeroDivisionError()
+    return 1.0 / t
+
+
+FUNCTIONS: Dict[str, Tuple[Callable[..., float], int, int]] = {
+    "sin": (math.sin, 1, 1), "cos": (math.cos, 1, 1), "tan": (math.tan, 1, 1),
+    "asin": (math.asin, 1, 1), "acos": (math.acos, 1, 1), "atan": (math.atan, 1, 1),
+    "arcsin": (math.asin, 1, 1), "arccos": (math.acos, 1, 1), "arctan": (math.atan, 1, 1),
+    "atan2": (math.atan2, 2, 2),
+    "sec": (_sec, 1, 1), "csc": (_csc, 1, 1), "cot": (_cot, 1, 1),
+    "sinh": (math.sinh, 1, 1), "cosh": (math.cosh, 1, 1), "tanh": (math.tanh, 1, 1),
+    "asinh": (math.asinh, 1, 1), "acosh": (math.acosh, 1, 1), "atanh": (math.atanh, 1, 1),
+    "exp": (math.exp, 1, 1),
+    "ln": (math.log, 1, 1),
+    "log": (_log_n, 1, 2),          # log(x)=طبیعی، log(x,b)=پایه b
+    "log10": (math.log10, 1, 1), "log2": (math.log2, 1, 1),
+    "sqrt": (math.sqrt, 1, 1), "cbrt": (lambda v: math.copysign(abs(v) ** (1 / 3), v), 1, 1),
+    "abs": (abs, 1, 1), "fabs": (math.fabs, 1, 1),
+    "floor": (math.floor, 1, 1), "ceil": (math.ceil, 1, 1), "trunc": (math.trunc, 1, 1),
+    "round": (round, 1, 2),
+    "sign": (_sign, 1, 1), "sgn": (_sign, 1, 1),
+    "min": (min, 2, 64), "max": (max, 2, 64),
+    "pow": (math.pow, 2, 2), "mod": (math.fmod, 2, 2),
+    "hypot": (math.hypot, 2, 2),
+    "deg": (math.degrees, 1, 1), "rad": (math.radians, 1, 1),
+    "sinc": (_sinc, 1, 1),
+    "gamma": (math.gamma, 1, 1), "erf": (math.erf, 1, 1),
+    "factorial": (math.factorial, 1, 1),
+}
+
+CONSTANTS: Dict[str, float] = {
+    "pi": math.pi, "e": math.e, "tau": math.tau,
+    "inf": math.inf, "infinity": math.inf, "nan": math.nan,
+    "true": 1.0, "false": 0.0,
+}
+
+# جدول سازگاری عقب‌رو (معنی‌های نسخه‌های قبلی حفظ شده‌اند)
+SAFE_FUNCTIONS: Dict[str, Any] = {
+    "sin": math.sin, "cos": math.cos, "tan": math.tan,
+    "asin": math.asin, "acos": math.acos, "atan": math.atan,
+    "sinh": math.sinh, "cosh": math.cosh, "tanh": math.tanh,
+    "exp": math.exp, "log": math.log10, "ln": math.log,
+    "sqrt": math.sqrt, "abs": abs, "floor": math.floor, "ceil": math.ceil,
+    "pi": math.pi, "e": math.e,
+}
+
+
+# ----------------------------------------------------------------------------
+# توکنایزر + پارسر عبارت ریاضی
+# ----------------------------------------------------------------------------
+class _Kind:
+    NUM, NAME, OP, END = "num", "name", "op", "end"
+
+
+@dataclass(frozen=True)
+class _Tok:
+    kind: str
+    value: str
+    pos: int
+
+
+_TOKEN_RE = re.compile(r"""
+    (?P<ws>\s+)
+  | (?P<num>\d+\.\d*(?:[eE][+-]?\d+)? |\.\d+(?:[eE][+-]?\d+)? |\d+(?:[eE][+-]?\d+)?)
+  | (?P<name>[A-Za-z_][A-Za-z_0-9]*)
+  | (?P<op>\*\*|//|[-+*/%,()^]|\|)
+""", re.VERBOSE)
+
+_UNICODE_OPS = {"−": "-", "–": "-", "—": "-", "×": "*", "·": "*", "÷": "/", "★": "**"}
+
+
+def _tokenize(src: str) -> List[_Tok]:
+    out: List[_Tok] = []
+    i, n = 0, len(src)
+    while i < n:
+        ch = src[i]
+        if ch in _UNICODE_OPS:
+            out.append(_Tok(_Kind.OP, _UNICODE_OPS[ch], i))
+            i += 1
+            continue
+        m = _TOKEN_RE.match(src, i)
+        if not m:
+            raise EvalError(f"نویسه‌ی نامجاز در عبارت ریاضی: {ch!r} (موقعیت {i})")
+        if m.lastgroup == "ws":
+            i = m.end()
+            continue
+        out.append(_Tok(m.lastgroup, m.group(), i))
+        i = m.end()
+    out.append(_Tok(_Kind.END, "", n))
+    return out
+
+
+@dataclass(frozen=True)
+class _Num:
+    value: float
+
+
+@dataclass(frozen=True)
+class _Var:
+    name: str
+
+
+@dataclass(frozen=True)
+class _Bin:
+    op: str
+    left: Any
+    right: Any
+
+
+@dataclass(frozen=True)
+class _Un:
+    op: str
+    operand: Any
+
+
+@dataclass(frozen=True)
+class _Call:
+    name: str
+    args: Tuple[Any, ...]
+
+
+class _Parser:
+    """پارسر بازگشتی با اولویت استاندارد و ضرب ضمنی صحیح (2pi، 1e-3، log10(x))."""
+
+    def __init__(self, toks: List[_Tok]):
+        self.t = toks
+        self.i = 0
+
+    def peek(self) -> _Tok:
+        return self.t[self.i]
+
+    def next(self) -> _Tok:
+        tok = self.t[self.i]
+        self.i += 1
+        return tok
+
+    def expect_op(self, *vals: str) -> _Tok:
+        tok = self.peek()
+        if tok.kind != _Kind.OP or tok.value not in vals:
+            raise EvalError(f"انتظار {'/'.join(vals)} بود، یافت شد: {tok.value!r}")
+        return self.next()
+
+    def parse_expr(self) -> Any:
+        node = self.parse_term()
+        while True:
+            tok = self.peek()
+            if tok.kind == _Kind.OP and tok.value in ("+", "-"):
+                self.next()
+                node = _Bin(tok.value, node, self.parse_term())
+            else:
+                return node
+
+    def parse_term(self) -> Any:
+        node = self.parse_unary()
+        while True:
+            tok = self.peek()
+            if tok.kind == _Kind.OP and tok.value in ("*", "/", "//", "%"):
+                self.next()
+                node = _Bin(tok.value, node, self.parse_unary())
+            elif self._starts_atom(tok):
+                node = _Bin("*", node, self.parse_unary())   # ضرب ضمنی
+            else:
+                return node
+
+    def _starts_atom(self, tok: _Tok) -> bool:
+        if tok.kind == _Kind.NUM:
+            return True
+        if tok.kind == _Kind.OP and tok.value == "(":
+            return True
+        if tok.kind == _Kind.NAME:
+            return True
+        return False
+
+    def parse_unary(self) -> Any:
+        tok = self.peek()
+        if tok.kind == _Kind.OP and tok.value in ("+", "-"):
+            self.next()
+            return _Un(tok.value, self.parse_unary())
+        return self.parse_power()
+
+    def parse_power(self) -> Any:
+        base = self.parse_atom()
+        tok = self.peek()
+        if tok.kind == _Kind.OP and tok.value in ("^", "**"):
+            self.next()
+            return _Bin("**", base, self.parse_unary())
+        return base
+
+    def parse_atom(self) -> Any:
+        tok = self.next()
+        if tok.kind == _Kind.NUM:
+            return _Num(float(tok.value))
+        if tok.kind == _Kind.OP and tok.value == "(":
+            node = self.parse_expr()
+            self.expect_op(")")
+            return node
+        if tok.kind == _Kind.NAME:
+            name = tok.value.lower()
+            nxt = self.peek()
+            if nxt.kind == _Kind.OP and nxt.value == "(":
+                if name not in FUNCTIONS:
+                    raise EvalError(f"تابع ناشناخته: {name}")
+                self.next()
+                args: List[Any] = []
+                if not (self.peek().kind == _Kind.OP and self.peek().value == ")"):
+                    args.append(self.parse_expr())
+                    while self.peek().kind == _Kind.OP and self.peek().value == ",":
+                        self.next()
+                        args.append(self.parse_expr())
+                self.expect_op(")")
+                return _Call(name, tuple(args))
+            return _Var(name)
+        raise EvalError(f"توکن غیرمنتظره: {tok.value!r}")
+
+
+# ----------------------------------------------------------------------------
+# پیش‌پردازنده LaTeX
+# ----------------------------------------------------------------------------
+_GREEK = {
+    "alpha": "alpha", "beta": "beta", "gamma": "gamma", "delta": "delta",
+    "theta": "theta", "lambda": "lambda", "mu": "mu", "nu": "nu", "xi": "xi",
+    "rho": "rho", "sigma": "sigma", "tau": "tau", "phi": "phi", "chi": "chi",
+    "psi": "psi", "omega": "omega", "pi": "pi", "Pi": "pi",
+}
+
+_CMD_REPLACE = {
+    r"\left": " ", r"\right": " ", r"\,": " ", r"\;": " ", r"\:": " ", r"\!": " ",
+    r"\cdot": "*", r"\times": "*", r"\div": "/", r"\pm": "+", r"\mp": "-",
+    r"\ast": "*", r"\star": "*",
+}
+
+
+def _match_brace(s: str, i: int) -> Tuple[str, int]:
+    """محتوای گروه {...} شروع‌شده در s[i]=='{' و اندیس بعد از آن."""
+    if i >= len(s) or s[i] != "{":
+        raise EvalError("انتظار '{' بود")
+    depth, j = 0, i
+    while j < len(s):
+        if s[j] == "{":
+            depth += 1
+        elif s[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return s[i + 1:j], j + 1
+        j += 1
+    raise EvalError("گروه '{...}' بسته نشده است")
+
+
+def _replace_groups(s: str, cmd: str, wrapper: Callable[[List[str]], str],
+                    n_groups: int, optional: bool = False) -> str:
+    limit = 200
+    while cmd in s and limit > 0:
+        limit -= 1
+        i = s.index(cmd)
+        j = i + len(cmd)
+        groups: List[str] = []
+        if optional and j < len(s) and s[j] == "[":
+            k = s.index("]", j)
+            groups.append(s[j + 1:k])
+            j = k + 1
+        try:
+            for _ in range(n_groups):
+                g, j = _match_brace(s, j)
+                groups.append(g)
+        except EvalError:
+            break
+        s = s[:i] + wrapper(groups) + s[j:]
+    return s
+
+
+def latex_to_expr(src: str) -> str:
+    """تبدیل عبارت LaTeX به عبارت ریاضی قابل‌ارزیابی (مقاوم)."""
+    s = src.strip()
+    s = _strip_tex_line_comments(s)
+    for k, v in _CMD_REPLACE.items():
+        s = s.replace(k, v)
+    s = _replace_groups(s, r"\frac", lambda g: f"(({g[0]})/({g[1]}))", 2)
+    s = _replace_groups(s, r"\dfrac", lambda g: f"(({g[0]})/({g[1]}))", 2)
+    s = _replace_groups(s, r"\tfrac", lambda g: f"(({g[0]})/({g[1]}))", 2)
+    s = _replace_groups(s, r"\sqrt", lambda g: (f"(({g[1]})**(1/({g[0]})))" if len(g) == 2
+                                              else f"sqrt({g[0]})"), 1, optional=True)
+    for cmd in (r"\mathrm", r"\mathit", r"\operatorname", r"\mathbf", r"\text"):
+        s = _replace_groups(s, cmd, lambda g: f"({g[0]})", 1)
+    s = re.sub(r"_\{([^{}]*)\}",
+               lambda m: ("_" + m.group(1) if re.fullmatch(r"\w+", m.group(1)) else ""), s)
+    guard = 0
+    while "{" in s and guard < 200:
+        guard += 1
+        i = s.find("{")
+        try:
+            g, j = _match_brace(s, i)
+        except EvalError:
+            raise EvalError("گروه '{...}' بسته نشده است") from None
+        s = s[:i] + "(" + g + ")" + s[j:]
+    s = re.sub(r"\\([A-Za-z]+)", lambda m: _GREEK.get(m.group(1), m.group(1)), s)
+    s = s.replace("\\", "")
+    return s
+
+
+_EXPR_PREFIX_RE = re.compile(r"^\s*(?:r|y|z|f|g|h)\b\s*(?:\([^()]*\))?\s*=\s*(?!=)", re.I)
+
+
+def normalize_expression(src: str) -> str:
+    s = str(src).strip()
+    # فقط اگر آکولادها «کل» عبارت را در بر گرفته باشند باز می‌کنیم
+    while len(s) >= 2 and s[0] == "{" and s[-1] == "}":
+        try:
+            _, end = _match_brace(s, 0)
+        except EvalError:
+            break
+        if end != len(s):
+            break
+        s = s[1:-1].strip()
+    # حذف پیشوندهای y=, z=, f(x)=, f(x,y)=, r=, r(theta)= و ...
+    m = _EXPR_PREFIX_RE.match(s)
+    if m:
+        s = s[m.end():].strip()
+    if "\\" in s or "^{" in s or "_{" in s:
+        s = latex_to_expr(s)
+    return s
+
+
+# ----------------------------------------------------------------------------
+# عبارت کامپایل‌شده + ارزیاب (با cache)
+# ----------------------------------------------------------------------------
+class _Domain(Exception):
+    pass
+
+
+class CompiledExpression:
+    __slots__ = ("source", "root", "_vars")
+
+    def __init__(self, source: str, root: Any, used_vars: Tuple[str, ...]):
+        self.source = source
+        self.root = root
+        self._vars = used_vars
+
+    @property
+    def variables(self) -> Tuple[str, ...]:
+        return self._vars
+
+    def evaluate(self, env: Dict[str, float], nan_on_error: bool = False) -> float:
+        try:
+            val = self._ev(self.root, env)
+        except _Domain:
+            if nan_on_error:
+                return math.nan
+            raise EvalError(f"خطای دامنه در عبارت: {self.source}") from None
+        except EvalError:
+            if nan_on_error:
+                return math.nan
+            raise
+        except Exception as exc:
+            if nan_on_error:
+                return math.nan
+            raise EvalError(f"خطای ارزیابی: {exc}") from exc
+        if isinstance(val, complex):
+            if nan_on_error:
+                return math.nan
+            raise EvalError("نتیجه‌ی مختلط (ریشه‌ی زوج از عدد منفی؟)")
+        return float(val)
+
+    def _ev(self, node: Any, env: Dict[str, float]) -> float:
+        cls = node.__class__
+        if cls is _Num:
+            return node.value
+        if cls is _Var:
+            name = node.name
+            if name in env:
+                return float(env[name])
+            if name in CONSTANTS:
+                return CONSTANTS[name]
+            raise EvalError(f"متغیر ناشناخته: {name}")
+        if cls is _Un:
+            v = self._ev(node.operand, env)
+            return -v if node.op == "-" else v
+        if cls is _Bin:
+            a = self._ev(node.left, env)
+            b = self._ev(node.right, env)
+            op = node.op
+            if op == "+":
+                return a + b
+            if op == "-":
+                return a - b
+            if op == "*":
+                return a * b
+            if op == "/":
+                if b == 0.0:
+                    raise _Domain()
+                return a / b
+            if op == "//":
+                if b == 0.0:
+                    raise _Domain()
+                return math.floor(a / b)
+            if op == "%":
+                if b == 0.0:
+                    raise _Domain()
+                return math.fmod(a, b)
+            if op == "**":
+                if a == 0.0 and b < 0:
+                    raise _Domain()
+                if a < 0 and b != int(b):
+                    raise _Domain()
+                try:
+                    r = a ** b
+                except OverflowError:
+                    return math.inf if a > 0 or int(b) % 2 == 0 else -math.inf
+                if isinstance(r, complex):
+                    raise _Domain()
+                if math.isnan(r) and not (math.isnan(a) or math.isnan(b)):
+                    raise _Domain()
+                return r
+            raise EvalError(f"عملگر پشتیبانی‌نشده: {op}")
+        if cls is _Call:
+            fn, lo, hi = FUNCTIONS[node.name]
+            if not (lo <= len(node.args) <= hi):
+                raise EvalError(f"تعداد آرگومان نامجاز برای {node.name}: {len(node.args)}")
+            args = [self._ev(a, env) for a in node.args]
+            try:
+                return float(fn(*args))
+            except ZeroDivisionError:
+                raise _Domain() from None
+            except ValueError:
+                raise _Domain() from None
+            except OverflowError:
+                return math.inf
+        raise EvalError("گره‌ی نامعتبر در درخت عبارت")
+
+    def call(self, *args: float, **kw: float) -> float:
+        env = dict(kw)
+        for name, val in zip(self._vars, args):
+            env[name] = val
+        return self.evaluate(env)
+
+
+_COMPILE_CACHE: Dict[str, CompiledExpression] = {}
+
+
+def compile_expression(src: str) -> CompiledExpression:
+    """کامپایل یک‌باره عبارت (با cache)."""
+    key = str(src)
+    hit = _COMPILE_CACHE.get(key)
+    if hit is not None:
+        return hit
+    norm = normalize_expression(key)
+    if not norm:
+        raise EvalError("عبارت ریاضی خالی است")
+    toks = _tokenize(norm)
+    parser = _Parser(toks)
+    root = parser.parse_expr()
+    if parser.peek().kind != _Kind.END:
+        raise EvalError(f"ادامه‌ی غیرمنتظره پس از پایان عبارت: {parser.peek().value!r}")
+    used: List[str] = []
+
+    def walk(nd: Any) -> None:
+        c = nd.__class__
+        if c is _Var:
+            if nd.name not in used and nd.name not in CONSTANTS:
+                used.append(nd.name)
+        elif c is _Bin:
+            walk(nd.left)
+            walk(nd.right)
+        elif c is _Un:
+            walk(nd.operand)
+        elif c is _Call:
+            for a in nd.args:
+                walk(a)
+
+    walk(root)
+    comp = CompiledExpression(key, root, tuple(used))
+    if len(_COMPILE_CACHE) > 4096:
+        _COMPILE_CACHE.clear()
+    _COMPILE_CACHE[key] = comp
+    return comp
+
+
+def safe_eval(expr: str, vars_dict: Dict[str, float]) -> float:
+    """API سازگار با موتور قبلی: ارزیابی امن عبارت با متغیرها."""
+    return compile_expression(expr).evaluate(dict(vars_dict), nan_on_error=False)
+
+
+# ----------------------------------------------------------------------------
+# ابزارهای عددی/رنگی مشترک
+# ----------------------------------------------------------------------------
+def clamp(v: float, lo: float, hi: float) -> float:
+    return lo if v < lo else hi if v > hi else v
+
+
+def nice_ticks(lo: float, hi: float, max_ticks: int = 8) -> Tuple[List[float], float]:
+    """تیک‌های «خوش‌عدد» (الگوریتم 1-2-5)."""
+    if not (math.isfinite(lo) and math.isfinite(hi)):
+        lo, hi = -1.0, 1.0
+    span = hi - lo
+    if span <= 0:
+        span = 1.0
+        lo, hi = lo - 0.5, hi + 0.5
+    raw = span / max(1, max_ticks)
+    mag = 10.0 ** math.floor(math.log10(raw))
+    norm = raw / mag
+    step = mag * (1.0 if norm < 1.5 else 2.0 if norm < 3.5 else 5.0 if norm < 7.5 else 10.0)
+    start = math.ceil(lo / step - 1e-9) * step
+    ticks: List[float] = []
+    v = start
+    while v <= hi + step * 1e-6 and len(ticks) < 64:
+        ticks.append(round(v, 12) if abs(v) < 1e12 else v)
+        v += step
+    return ticks, step
+
+
+def fmt_num(v: float, step: float) -> str:
+    if v == 0:
+        return "0"
+    if not math.isfinite(v):
+        return "inf" if v > 0 else "-inf"
+    av = abs(v)
+    if av >= 1e6 or av < 1e-4:
+        mant, _, exp = f"{v:.3e}".partition("e")
+        mant = mant.rstrip("0").rstrip(".")
+        exp = exp.replace("+", "").lstrip("0") or "0"
+        if exp.startswith("-"):
+            exp = "-" + exp[1:].lstrip("0")
+        return f"{mant}e{exp}"
+    dec = 0 if step >= 1 else min(6, int(math.ceil(-math.log10(step))))
+    s = f"{v:.{dec}f}"
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    return s or "0"
+
+
+def percentile(sorted_vals: Sequence[float], q: float) -> float:
+    if not sorted_vals:
+        return math.nan
+    k = (len(sorted_vals) - 1) * q
+    f = math.floor(k)
+    c = min(f + 1, len(sorted_vals) - 1)
+    return sorted_vals[f] + (sorted_vals[c] - sorted_vals[f]) * (k - f)
+
+
+def robust_range(values: Sequence[float], pad_frac: float = 0.08,
+                 clip_outliers: bool = True) -> Tuple[float, float, bool]:
+    """بازه‌ی مقاوم به دورافتاده‌ها (مجانب‌ها) با برش صدکی."""
+    vals = sorted(v for v in values if math.isfinite(v))
+    if not vals:
+        return -1.0, 1.0, False
+    lo, hi = vals[0], vals[-1]
+    clipped = False
+    if clip_outliers and len(vals) >= 12:
+        p02, p98 = percentile(vals, 0.02), percentile(vals, 0.98)
+        full = hi - lo
+        core = p98 - p02
+        if core > 0 and full > 6.0 * core:
+            lo, hi = p02, p98
+            clipped = True
+    if hi - lo < 1e-9:
+        mid = (hi + lo) / 2.0
+        lo, hi = mid - 1.0, mid + 1.0
+    pad = (hi - lo) * pad_frac
+    return lo - pad, hi + pad, clipped
+
+
+_HEX_RE = re.compile(r"^#?([0-9a-fA-F]{6})$")
+
+NAMED_COLORS: Dict[str, str] = {
+    "red": "#d55e00", "blue": "#0072b2", "green": "#009e73", "black": "#0f172a",
+    "orange": "#e69f00", "purple": "#cc79a7", "violet": "#7c3aed", "brown": "#92400e",
+    "pink": "#db2777", "cyan": "#56b4e9", "gray": "#64748b", "grey": "#64748b",
+    "yellow": "#ca8a04", "magenta": "#c026d3", "teal": "#0d9488", "indigo": "#4f46e5",
+    "white": "#ffffff", "darkgray": "#334155", "lightgray": "#cbd5e1",
+}
+
+# پالت علمی Okabe-Ito (مقاوم در برابر کوررنگی و خوانا در چاپ)
+PALETTE: List[str] = [
+    "#0072b2",  # Blue
+    "#d55e00",  # Vermilion
+    "#009e73",  # Bluish green
+    "#cc79a7",  # Reddish purple
+    "#e69f00",  # Orange
+    "#56b4e9",  # Sky blue
+    "#0f172a",  # Ink
+    "#7c3aed",  # Violet
+]
+
+
+def hex_rgb(h: str) -> Tuple[int, int, int]:
+    h = h.lstrip("#")
+    return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+
+
+def rgb_hex(r: float, g: float, b: float) -> str:
+    return "#{:02x}{:02x}{:02x}".format(
+        int(clamp(round(r), 0, 255)),
+        int(clamp(round(g), 0, 255)),
+        int(clamp(round(b), 0, 255)),
+    )
+
+
+def to_hex(color: Optional[str], idx: int = 0) -> str:
+    """نام رنگ / Hex / ترکیب xcolor (مثل green!60!black) → Hex."""
+    if not color:
+        return PALETTE[idx % len(PALETTE)]
+    c = color.strip().lower()
+    if c in NAMED_COLORS:
+        return NAMED_COLORS[c]
+    m = _HEX_RE.match(c)
+    if m:
+        return "#" + m.group(1)
+    if "!" in c:
+        parts = [p.strip() for p in c.split("!") if p.strip()]
+        if len(parts) >= 2 and parts[0] in NAMED_COLORS:
+            try:
+                pct = clamp(float(parts[1]), 0.0, 100.0) / 100.0
+                c2_name = parts[2] if len(parts) >= 3 else "white"
+                c2_hex = NAMED_COLORS.get(c2_name, "#ffffff")
+                r1, g1, b1 = hex_rgb(NAMED_COLORS[parts[0]])
+                r2, g2, b2 = hex_rgb(c2_hex)
+                return rgb_hex(
+                    r1 * pct + r2 * (1.0 - pct),
+                    g1 * pct + g2 * (1.0 - pct),
+                    b1 * pct + b2 * (1.0 - pct),
+                )
+            except ValueError:
+                pass
+    return PALETTE[idx % len(PALETTE)]
+
+
+_VIRIDIS = [(68, 1, 84), (59, 82, 139), (33, 145, 140), (94, 201, 98), (253, 231, 37)]
+_PLASMA = [(13, 8, 135), (126, 3, 168), (204, 71, 120), (248, 149, 64), (240, 249, 33)]
+_COOLWARM = [(59, 76, 192), (141, 176, 254), (221, 221, 221), (244, 154, 123), (180, 4, 38)]
+_COLORMAPS = {"viridis": _VIRIDIS, "plasma": _PLASMA, "coolwarm": _COOLWARM}
+
+
+def colormap(t: float, name: str = "viridis") -> Tuple[int, int, int]:
+    stops = _COLORMAPS.get(str(name).lower(), _VIRIDIS)
+    t = clamp(t, 0.0, 1.0) * (len(stops) - 1)
+    i = int(math.floor(t))
+    j = min(i + 1, len(stops) - 1)
+    f = t - i
+    a, b = stops[i], stops[j]
+    return (
+        int(a[0] + (b[0] - a[0]) * f),
+        int(a[1] + (b[1] - a[1]) * f),
+        int(a[2] + (b[2] - a[2]) * f),
+    )
+
+
+# ----------------------------------------------------------------------------
+# بوم SVG
+# ----------------------------------------------------------------------------
+class SVG:
+    def __init__(
+        self,
+        width: float,
+        height: float,
+        bg: str = "#ffffff",
+        font: str = "Tahoma, 'Segoe UI', Arial, sans-serif",
+    ):
+        self.w = float(width)
+        self.h = float(height)
+        self.bg = bg
+        self.font = font
+        self.body: List[str] = []
+        self.defs: List[str] = []
+
+    def rect(self, x, y, w, h, fill="none", stroke=None, sw=1.0, rx=0.0, dash=None, op=1.0):
+        d = f'<rect x="{x:.2f}" y="{y:.2f}" width="{max(w, 0):.2f}" height="{max(h, 0):.2f}"'
+        if rx:
+            d += f' rx="{rx:.2f}"'
+        d += f' fill="{fill}"'
+        if stroke:
+            d += f' stroke="{stroke}" stroke-width="{sw:.2f}"'
+        if dash:
+            d += f' stroke-dasharray="{dash}"'
+        if op != 1.0:
+            d += f' opacity="{op:.3f}"'
+        self.body.append(d + "/>")
+
+    def line(self, x1, y1, x2, y2, stroke="#000", sw=1.0, dash=None, op=1.0, cap="butt"):
+        d = (
+            f'<line x1="{x1:.2f}" y1="{y1:.2f}" x2="{x2:.2f}" y2="{y2:.2f}" '
+            f'stroke="{stroke}" stroke-width="{sw:.2f}" stroke-linecap="{cap}"'
+        )
+        if dash:
+            d += f' stroke-dasharray="{dash}"'
+        if op != 1.0:
+            d += f' opacity="{op:.3f}"'
+        self.body.append(d + "/>")
+
+    def path(self, d_attr, stroke=None, sw=1.0, fill="none", dash=None, op=1.0,
+             cap="round", join="round"):
+        s = f'<path d="{d_attr}" fill="{fill}"'
+        if stroke:
+            s += (f' stroke="{stroke}" stroke-width="{sw:.2f}" '
+                  f'stroke-linecap="{cap}" stroke-linejoin="{join}"')
+        if dash:
+            s += f' stroke-dasharray="{dash}"'
+        if op != 1.0:
+            s += f' opacity="{op:.3f}"'
+        self.body.append(s + "/>")
+
+    def poly(self, pts, fill="none", stroke=None, sw=1.0, op=1.0):
+        s = " ".join(f"{x:.2f},{y:.2f}" for x, y in pts)
+        d = f'<polygon points="{s}" fill="{fill}"'
+        if stroke:
+            d += f' stroke="{stroke}" stroke-width="{sw:.2f}" stroke-linejoin="round"'
+        if op != 1.0:
+            d += f' opacity="{op:.3f}"'
+        self.body.append(d + "/>")
+
+    def circle(self, cx, cy, r, fill="none", stroke=None, sw=1.0, op=1.0, dash=None):
+        d = f'<circle cx="{cx:.2f}" cy="{cy:.2f}" r="{max(r, 0):.2f}" fill="{fill}"'
+        if stroke:
+            d += f' stroke="{stroke}" stroke-width="{sw:.2f}"'
+        if dash:
+            d += f' stroke-dasharray="{dash}"'
+        if op != 1.0:
+            d += f' opacity="{op:.3f}"'
+        self.body.append(d + "/>")
+
+    def arrow_head(self, x: float, y: float, ang: float,
+                   color: str = "#0f172a", size: float = 9.0):
+        a1, a2 = ang + 2.62, ang - 2.62
+        self.poly(
+            [
+                (x, y),
+                (x + size * math.cos(a1), y + size * math.sin(a1)),
+                (x + size * math.cos(a2), y + size * math.sin(a2)),
+            ],
+            fill=color,
+        )
+
+    def text(self, x, y, s, size=11.0, fill="#334155", anchor="start",
+             weight="normal", rotate=None, family=None, op=1.0, mono=False,
+             halo: float = 0.0, math_fmt: bool = False):
+        txt = format_svg_math_tspan(s, size) if math_fmt else xesc(shape_text(s))
+        fam = "Consolas, monospace" if mono else (family or self.font)
+        tr = f' transform="rotate({rotate:.1f} {x:.2f} {y:.2f})"' if rotate else ""
+        o = f' opacity="{op:.3f}"' if op != 1.0 else ""
+        if halo > 0:
+            self.body.append(
+                f'<text x="{x:.2f}" y="{y:.2f}" font-family="{fam}" font-size="{size:.1f}" '
+                f'font-weight="{weight}" fill="#ffffff" stroke="#ffffff" '
+                f'stroke-width="{halo:.1f}" text-anchor="{anchor}"{tr}{o}>{txt}</text>'
+            )
+        self.body.append(
+            f'<text x="{x:.2f}" y="{y:.2f}" font-family="{fam}" font-size="{size:.1f}" '
+            f'font-weight="{weight}" fill="{fill}" text-anchor="{anchor}"{tr}{o}>{txt}</text>'
+        )
+
+    def text_bg(self, x, y, s, size=11.0, fill="#334155", anchor="middle",
+                bg="#ffffff", border: Optional[str] = None, pad=3.5,
+                weight="normal", mono=False, math_fmt: bool = True):
+        w_est = _visible_text_len(s) * size * 0.62 + 2 * pad + 4
+        h_est = size * 1.48
+        bx = x - w_est / 2 if anchor == "middle" else (x - w_est if anchor == "end" else x)
+        self.rect(bx, y - size * 1.04, w_est, h_est, fill=bg, stroke=border,
+                  sw=0.9 if border else 0.0, rx=4.0, op=0.94)
+        self.text(x, y, s, size=size, fill=fill, anchor=anchor, weight=weight,
+                  mono=mono, math_fmt=math_fmt)
+
+    def clip_begin(self, cid, x, y, w, h):
+        self.defs.append(
+            f'<clipPath id="{cid}"><rect x="{x:.2f}" y="{y:.2f}" '
+            f'width="{max(w, 0):.2f}" height="{max(h, 0):.2f}"/></clipPath>'
+        )
+        self.body.append(f'<g clip-path="url(#{cid})">')
+
+    def clip_end(self):
+        self.body.append("</g>")
+
+    def raw(self, xml: str):
+        self.body.append(xml)
+
+    def finish(self) -> str:
+        defs = f"<defs>{''.join(self.defs)}</defs>" if self.defs else ""
+        return (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{self.w:.0f}" '
+            f'height="{self.h:.0f}" viewBox="0 0 {self.w:.0f} {self.h:.0f}">'
+            f'<rect width="{self.w:.0f}" height="{self.h:.0f}" fill="{self.bg}"/>'
+            f"{defs}{''.join(self.body)}</svg>"
+        )
+
+
+# ----------------------------------------------------------------------------
+# شطرنجی‌سازی SVG → PNG  (PyMuPDF → resvg_py → cairosvg → rsvg-convert)
+# ----------------------------------------------------------------------------
+def _png_size(data: bytes) -> Tuple[int, int]:
+    if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise RasterizationError("خروجی شطرنجی‌سازی PNG معتبر نیست")
+    return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+
+
+def svg_to_png(svg_str: str, dpi: int = 150) -> bytes:
+    """SVG را با DPI واقعی (zoom=dpi/72) به PNG تبدیل می‌کند + زنجیره fallback."""
+    zoom = float(dpi) / 72.0
+    errors: List[str] = []
+
+    if pymupdf is not None:
+        try:
+            doc = pymupdf.open(stream=svg_str.encode("utf-8"), filetype="svg")
+            try:
+                pix = doc[0].get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
+                data = pix.tobytes("png")
+            finally:
+                doc.close()
+            _png_size(data)
+            return data
+        except Exception as exc:
+            errors.append(f"pymupdf: {exc}")
+
+    if resvg_py is not None:
+        try:
+            data = resvg_py.svg_to_bytes(svg_string=svg_str, zoom=zoom)
+            _png_size(data)
+            return data
+        except Exception as exc:
+            errors.append(f"resvg_py: {exc}")
+
+    if cairosvg is not None:
+        try:
+            data = cairosvg.svg2png(bytestring=svg_str.encode("utf-8"), scale=zoom)
+            _png_size(data)
+            return data
+        except Exception as exc:
+            errors.append(f"cairosvg: {exc}")
+
+    try:
+        proc = subprocess.run(
+            ["rsvg-convert", "-z", f"{zoom:.3f}", "-f", "png"],
+            input=svg_str.encode("utf-8"),
+            capture_output=True,
+            timeout=60,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            _png_size(proc.stdout)
+            return proc.stdout
+        errors.append(f"rsvg-convert: {proc.stderr.decode('utf-8', 'replace')[:180]}")
+    except Exception as exc:
+        errors.append(f"rsvg-convert: {exc}")
+
+    raise RasterizationError("هیچ backend شطرنجی‌سازی در دسترس نیست: " + " | ".join(errors))
+
+
+def _svg_to_png_bytes(svg_str: str, dpi: int = 150) -> bytes:   # سازگاری عقب‌رو
+    return svg_to_png(svg_str, dpi)
+
+
+# ----------------------------------------------------------------------------
+# حل‌کننده ضدتداخل برچسب‌ها (Normal Offset + Iterative Repulsion)
+# ----------------------------------------------------------------------------
+@dataclass
+class _LabelBox:
+    x: float
+    y: float
+    w: float
+    h: float
+    text: str
+    color: str
+    anchor_x: float
+    anchor_y: float
+
+
+def _resolve_label_collisions(
+    boxes: List[_LabelBox],
+    x_min: float,
+    x_max: float,
+    y_min: float,
+    y_max: float,
+    iterations: int = 32,
+) -> None:
+    """دفع تکرارشونده (شبیه adjustText) برای حذف هم‌پوشانی و خروج از کادر."""
+    pad = 4.0
+    for _ in range(iterations):
+        moved = False
+        for i in range(len(boxes)):
+            for j in range(i + 1, len(boxes)):
+                a, b = boxes[i], boxes[j]
+                dx = b.x - a.x
+                dy = b.y - a.y
+                ox = (a.w + b.w) / 2.0 + pad - abs(dx)
+                oy = (a.h + b.h) / 2.0 + pad - abs(dy)
+                if ox > 0 and oy > 0:
+                    moved = True
+                    if oy <= ox:
+                        shift = (oy / 2.0 + 1.0) * (1.0 if dy >= 0 else -1.0)
+                        a.y -= shift
+                        b.y += shift
+                    else:
+                        shift = (ox / 2.0 + 1.0) * (1.0 if dx >= 0 else -1.0)
+                        a.x -= shift
+                        b.x += shift
+        for b in boxes:
+            b.x = clamp(b.x, x_min + b.w / 2.0 + 4.0, max(x_min + b.w / 2.0 + 4.0, x_max - b.w / 2.0 - 4.0))
+            b.y = clamp(b.y, y_min + b.h / 2.0 + 4.0, max(y_min + b.h / 2.0 + 4.0, y_max - b.h / 2.0 - 4.0))
+        if not moved:
+            break
+
+
+def _place_inline_curve_labels(
+    svg: SVG,
+    series_items: List[Tuple[List[Tuple[float, float]], str, str]],
+    margin_l: float,
+    margin_t: float,
+    pw: float,
+    ph: float,
+) -> None:
+    """جانمایی برچسب روی منحنی با بردار نرمال واحد n=(-dy,dx)/|..| + دفع تداخل."""
+    boxes: List[_LabelBox] = []
+    fs = 11.0
+    for idx, (px_pts, label, color) in enumerate(series_items):
+        if not label or len(px_pts) < 4:
+            continue
+        vis = [
+            (k, p)
+            for k, p in enumerate(px_pts)
+            if (margin_l + 28 <= p[0] <= margin_l + pw - 28
+                    and margin_t + 22 <= p[1] <= margin_t + ph - 22)
+        ]
+        if not vis:
+            continue
+        frac = 0.25 + 0.55 * ((idx + 0.5) / max(len(series_items), 1))
+        chosen_pos = int(clamp(round(frac * (len(vis) - 1)), 0, len(vis) - 1))
+        k, (ax_, ay_) = vis[chosen_pos]
+        p_prev = px_pts[max(0, k - 2)]
+        p_next = px_pts[min(len(px_pts) - 1, k + 2)]
+        tx, ty = p_next[0] - p_prev[0], p_next[1] - p_prev[1]
+        L = math.hypot(tx, ty) or 1.0
+        nx, ny = -ty / L, tx / L
+        if ny > 0:                       # ترجیح سمت بالا (y در SVG رو به پایین)
+            nx, ny = -nx, -ny
+        w_est = _visible_text_len(label) * fs * 0.62 + 12.0
+        h_est = fs * 1.55
+        lx = ax_ + nx * 18.0
+        ly = ay_ + ny * 18.0
+        boxes.append(_LabelBox(lx, ly, w_est, h_est, label, color, ax_, ay_))
+
+    if not boxes:
+        return
+    _resolve_label_collisions(boxes, margin_l, margin_l + pw, margin_t, margin_t + ph)
+    for b in boxes:
+        dist = math.hypot(b.x - b.anchor_x, b.y - b.anchor_y)
+        if dist > 26.0:
+            svg.line(b.anchor_x, b.anchor_y, b.x, b.y, stroke=b.color,
+                     sw=0.9, dash="3,2", op=0.65)
+        svg.text_bg(b.x, b.y + 4.0, b.text, size=fs, fill=b.color,
+                    border=b.color, weight="bold")
+
+
+# ----------------------------------------------------------------------------
+# بخش ۱: پارسر و رندرر 2بعدی PGFPlots
+# ----------------------------------------------------------------------------
+@dataclass
+class Series2D:
+    kind: str                      # 'func' | 'param' | 'points'
+    expr: Optional[CompiledExpression] = None
+    expr_y: Optional[CompiledExpression] = None
+    points: List[Tuple[float, float]] = field(default_factory=list)
+    color: Optional[str] = None
+    dash: Optional[str] = None
+    mark: Optional[str] = None
+    only_marks: bool = False
+    line_width: float = 2.4
+    label: Optional[str] = None
+    domain: Optional[Tuple[float, float]] = None
+    samples: Optional[int] = None
+    variable: str = "x"
+
+
+@dataclass
+class AxisOpts:
+    x_min: Optional[float] = None
+    x_max: Optional[float] = None
+    y_min: Optional[float] = None
+    y_max: Optional[float] = None
+    domain: Tuple[float, float] = (-5.0, 5.0)
+    samples: int = 220
+    xlabel: str = "x"
+    ylabel: str = "y"
+    title: str = ""
+    grid: bool = True
+    frame: bool = True
+    axis_middle: bool = False
+    y_log: bool = False
+    legend_pos: str = "north east"
+    inline_labels: bool = False
+    restrict_y: Optional[Tuple[float, float]] = None
+    vlines: List[float] = field(default_factory=list)
+
+
+def _split_top(s: str, sep: str = ",") -> List[str]:
+    out, depth, cur = [], 0, []
+    for ch in s:
+        if ch in "[{(":
+            depth += 1
+        elif ch in "]})":
+            depth -= 1
+        if ch == sep and depth == 0:
+            out.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    out.append("".join(cur))
+    return [p.strip() for p in out if p.strip()]
+
+
+def _opt_value_num(raw: str) -> Optional[float]:
+    raw = raw.strip().strip("{}")
+    try:
+        return safe_eval(raw, {})
+    except Exception:
+        return None
+
+
+def _parse_axis_options(opts_raw: str, ax: AxisOpts) -> None:
+    for part in _split_top(opts_raw):
+        if "=" not in part:
+            p = part.strip().lower()
+            if p in ("inline labels", "inlinelabels"):
+                ax.inline_labels = True
+            elif p in ("center axes", "middle"):
+                ax.axis_middle = True
+                ax.frame = False
+            continue
+        key, val = part.split("=", 1)
+        key = key.strip().lower()
+        uv = val.strip().strip("{}").strip()
+        if key == "domain":
+            m = re.match(r"^([^:]+):([^:]+)$", uv)
+            if m:
+                a, b = _opt_value_num(m.group(1)), _opt_value_num(m.group(2))
+                if a is not None and b is not None and b > a:
+                    ax.domain = (a, b)
+        elif key == "samples":
+            v = _opt_value_num(uv)
+            if v:
+                ax.samples = int(clamp(v, 16, 4000))
+        elif key in ("xmin", "xmax", "ymin", "ymax"):
+            v = _opt_value_num(uv)
+            if v is not None:
+                setattr(ax, {"xmin": "x_min", "xmax": "x_max",
+                             "ymin": "y_min", "ymax": "y_max"}[key], v)
+        elif key in ("xlabel", "ylabel", "title"):
+            setattr(ax, key, uv)
+        elif key == "ymode":
+            ax.y_log = uv.lower() == "log"
+        elif key == "grid":
+            ax.grid = uv.lower() != "none"
+        elif key in ("axis lines", "axislines", "spines"):
+            low = uv.lower()
+            if low in ("middle", "center"):
+                ax.axis_middle = True
+                ax.frame = False
+            elif low == "none":
+                ax.frame = False
+                ax.axis_middle = False
+            else:
+                ax.frame = True
+        elif key in ("inline labels", "inlinelabels"):
+            ax.inline_labels = uv.lower() in ("true", "1", "yes")
+        elif key in ("legend pos", "legend style"):
+            m = re.search(r"(north|south)( east| west)?", uv.lower())
+            if m:
+                ax.legend_pos = (m.group(1) + (m.group(2) or "")).strip()
+        elif key == "restrict y to domain":
+            m = re.match(r"^([^:]+):([^:]+)$", uv)
+            if m:
+                a, b = _opt_value_num(m.group(1)), _opt_value_num(m.group(2))
+                if a is not None and b is not None:
+                    ax.restrict_y = (a, b)
+        elif key in ("vlines", "ref lines"):
+            for tok in re.split(r"[,;\s]+", uv):
+                v = _opt_value_num(tok)
+                if v is not None:
+                    ax.vlines.append(v)
+
+
+_ADDPLOT_RE = re.compile(r"\\addplot\s*\+?\s*(\[[^\]]*\])?", re.IGNORECASE)
+_LEGEND_RE = re.compile(r"\\addlegendentry\s*(?:\[[^\]]*\])?\s*\{", re.IGNORECASE)
+_COORD_RE = re.compile(r"\(\s*([^,()\s]+)\s*[,;]\s*([^,()\s]+)\s*\)")
+
+
+def _parse_series_opts(raw: str, s: Series2D) -> None:
+    for part in _split_top(raw):
+        p = part.strip().lower()
+        if not p:
+            continue
+        if "=" in p:
+            k, v = p.split("=", 1)
+            k, v = k.strip(), v.strip().strip("{}")
+            if k in ("color", "draw", "col"):
+                s.color = v
+            elif k == "mark":
+                s.mark = v if v != "none" else None
+            elif k in ("line width", "linewidth"):
+                m = re.match(r"^([0-9.]+)", v)
+                if m:
+                    s.line_width = clamp(float(m.group(1)) * 2.0, 0.6, 8.0)
+            elif k == "domain":
+                mm = re.match(r"^([^:]+):([^:]+)$", v)
+                if mm:
+                    a, b = _opt_value_num(mm.group(1)), _opt_value_num(mm.group(2))
+                    if a is not None and b is not None:
+                        s.domain = (a, b)
+            elif k == "samples":
+                vv = _opt_value_num(v)
+                if vv:
+                    s.samples = int(clamp(vv, 8, 4000))
+            elif k == "variable":
+                s.variable = v or "x"
+            elif k == "label":
+                s.label = v
+            elif k == "dash pattern":
+                s.dash = "6,4"
+            continue
+        if p in ("dashed", "densely dashed", "loosely dashed"):
+            s.dash = "6,4" if p == "dashed" else ("3.5,3" if p == "densely dashed" else "9,6")
+        elif p in ("dotted", "densely dotted"):
+            s.dash = "1.6,2.6"
+        elif p == "thick":
+            s.line_width = 2.8
+        elif p == "very thick":
+            s.line_width = 3.4
+        elif p in ("only marks", "scatter", "onlymarks"):
+            s.only_marks = True
+            s.mark = s.mark or "*"
+        elif p in NAMED_COLORS or ("!" in p and p.split("!", 1)[0] in NAMED_COLORS) or _HEX_RE.match(p):
+            s.color = p
+        elif p in ("*", "o", "x", "+", "square*", "square", "triangle*"):
+            s.mark = p
+
+
+def _match_parametric(chunk: str) -> Optional[Tuple[str, str]]:
+    """تشخیص فرم پارامتری pgfplots: ( {fx(t)} , {fy(t)} ) با آکولاد متوازن."""
+    i = chunk.find("(")
+    while i != -1:
+        j = i + 1
+        while j < len(chunk) and chunk[j] in " \t\n":
+            j += 1
+        if j < len(chunk) and chunk[j] == "{":
+            try:
+                g1, j2 = _match_brace(chunk, j)
+            except EvalError:
+                return None
+            while j2 < len(chunk) and chunk[j2] in " \t\n,":
+                j2 += 1
+            if j2 < len(chunk) and chunk[j2] == "{":
+                try:
+                    g2, _ = _match_brace(chunk, j2)
+                except EvalError:
+                    return None
+                return g1, g2
+        i = chunk.find("(", i + 1)
+    return None
+
+
+def _extract_balanced_braces_in_chunk(chunk: str) -> Optional[str]:
+    """استخراج دقیق بیرونی‌ترین گروه {...} متوازن (رفع BUG-03)."""
+    pos = chunk.find("{")
+    if pos == -1:
+        return None
+    try:
+        inner, _ = _match_brace(chunk, pos)
+        return inner
+    except EvalError:
+        return None
+
+
+def parse_pgfplots(code: str) -> Tuple[AxisOpts, List[Series2D]]:
+    ax = AxisOpts()
+    series: List[Series2D] = []
+    clean_code = _strip_tex_line_comments(code)
+    m_axis = re.search(r"\\begin\{axis\}\s*(\[[^\]]*\])?", clean_code, re.IGNORECASE)
+    body = clean_code
+    if m_axis:
+        if m_axis.group(1):
+            _parse_axis_options(m_axis.group(1)[1:-1], ax)
+        end = clean_code.find(r"\end{axis}", m_axis.end())
+        body = clean_code[m_axis.end(): end if end != -1 else len(clean_code)]
+    else:
+        m_opt = re.match(r"^\s*\[([^\]]*)\]", clean_code)
+        if m_opt and r"\addplot" not in clean_code[: m_opt.end()]:
+            _parse_axis_options(m_opt.group(1), ax)
+            body = clean_code[m_opt.end():]
+
+    legends: List[str] = []
+    for ml in _LEGEND_RE.finditer(body):
+        try:
+            leg_txt, _ = _match_brace(body, ml.end() - 1)
+            legends.append(leg_txt.strip())
+        except EvalError:
+            pass
+
+    matches = list(_ADDPLOT_RE.finditer(body))
+    if not matches:
+        inner = _extract_balanced_braces_in_chunk(body) or body.strip().rstrip(";")
+        if inner:
+            s = Series2D(kind="func")
+            try:
+                s.expr = compile_expression(inner)
+                series.append(s)
+            except EvalError:
+                pass
+        return ax, series
+
+    for idx, m in enumerate(matches):
+        opts_raw = m.group(1)[1:-1] if m.group(1) else ""
+        chunk = body[m.end(): matches[idx + 1].start() if idx + 1 < len(matches) else len(body)]
+        chunk = re.split(r"\\addlegendentry|\\addplot", chunk)[0]
+        s = Series2D(kind="func")
+        _parse_series_opts(opts_raw, s)
+
+        m_coord = re.search(r"coordinates\s*\{", chunk, re.I)
+        m_table = re.search(r"table\s*(?:\[[^\]]*\])?\s*\{", chunk, re.I)
+        m_par = _match_parametric(chunk)
+
+        if m_coord:
+            try:
+                src, _ = _match_brace(chunk, m_coord.end() - 1)
+                pts = [(float(a), float(b)) for a, b in _COORD_RE.findall(src)]
+                if pts:
+                    s.kind = "points"
+                    s.points = pts
+                    series.append(s)
+            except (EvalError, ValueError):
+                pass
+            continue
+
+        if m_table:
+            try:
+                tbl, _ = _match_brace(chunk, m_table.end() - 1)
+                pts = []
+                for line in tbl.strip().splitlines():
+                    nums = re.findall(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?", line)
+                    if len(nums) >= 2:
+                        pts.append((float(nums[0]), float(nums[1])))
+                if pts:
+                    s.kind = "points"
+                    s.points = pts
+                    series.append(s)
+            except (EvalError, ValueError):
+                pass
+            continue
+
+        if m_par:
+            try:
+                s.expr = compile_expression(m_par[0])
+                s.expr_y = compile_expression(m_par[1])
+                s.kind = "param"
+                s.variable = s.variable if s.variable != "x" else "t"
+                series.append(s)
+            except EvalError:
+                continue
+            continue
+
+        expr_str = _extract_balanced_braces_in_chunk(chunk)
+        if expr_str:
+            try:
+                s.expr = compile_expression(expr_str)
+                series.append(s)
+            except EvalError:
+                continue
+
+    for i, s in enumerate(series):
+        if s.label is None and i < len(legends):
+            s.label = legends[i]
+    return ax, series
+
+
+# ----------------------------------------------------------------------------
+# نمونه‌برداری تطبیقی + تشخیص مجانب
+# ----------------------------------------------------------------------------
+def _sample_func(expr: CompiledExpression, var: str, x0: float, x1: float,
+                 n: int, nan_ok: bool = True) -> List[Tuple[float, float]]:
+    n = max(2, n)
+    step = (x1 - x0) / (n - 1)
+    pts: List[Tuple[float, float]] = []
+    for i in range(n):
+        xv = x0 + i * step
+        pts.append((xv, expr.evaluate({var: xv}, nan_on_error=nan_ok)))
+    return pts
+
+
+def _refine(pts: List[Tuple[float, float]], expr: CompiledExpression, var: str,
+            sx: Callable[[float], float], sy: Callable[[float], float],
+            tol_px: float = 1.1, max_depth: int = 3, cap: int = 4000) -> List[Tuple[float, float]]:
+    out: List[Tuple[float, float]] = []
+    for i in range(len(pts) - 1):
+        out.append(pts[i])
+        if len(out) > cap:
+            out.extend(pts[i + 1:])
+            return out
+        _refine_seg(pts[i], pts[i + 1], expr, var, sx, sy, tol_px, max_depth, out, cap)
+    out.append(pts[-1])
+    return out
+
+
+def _refine_seg(a, b, expr, var, sx, sy, tol, depth, out, cap):
+    if depth <= 0 or len(out) > cap:
+        return
+    ax_, ay_ = a
+    bx_, by_ = b
+    if not (math.isfinite(ay_) and math.isfinite(by_)):
+        return
+    mx = (ax_ + bx_) / 2.0
+    my = expr.evaluate({var: mx}, nan_on_error=True)
+    if not math.isfinite(my):
+        return
+    pax, pay = sx(ax_), sy(ay_)
+    pbx, pby = sx(bx_), sy(by_)
+    pmx, pmy = sx(mx), sy(my)
+    if not (math.isfinite(pay) and math.isfinite(pby) and math.isfinite(pmy)):
+        return
+    dx, dy = pbx - pax, pby - pay
+    L2 = dx * dx + dy * dy
+    if L2 < 1e-9:
+        dev = math.hypot(pmx - pax, pmy - pay)
+    else:
+        t = clamp(((pmx - pax) * dx + (pmy - pay) * dy) / L2, 0.0, 1.0)
+        dev = math.hypot(pmx - (pax + t * dx), pmy - (pay + t * dy))
+    if dev > tol:
+        _refine_seg(a, (mx, my), expr, var, sx, sy, tol, depth - 1, out, cap)
+        out.append((mx, my))
+        _refine_seg((mx, my), b, expr, var, sx, sy, tol, depth - 1, out, cap)
+
+
+def _domain_boundary_pole(expr: CompiledExpression, var: str,
+                          x_nan: float, x_fin: float, thresh: float) -> Optional[float]:
+    """مرز دامنه (مثل ln(x) در 0): تنصیف تا مرز NaN/finite و آزمون بزرگ‌بودن |f|."""
+    lo, hi = x_nan, x_fin
+    for _ in range(40):
+        mid = (lo + hi) / 2.0
+        g = expr.evaluate({var: mid}, nan_on_error=True)
+        if math.isfinite(g):
+            hi = mid
+        else:
+            lo = mid
+    g_near = expr.evaluate({var: hi}, nan_on_error=True)
+    if math.isfinite(g_near) and abs(g_near) > thresh:
+        return (lo + hi) / 2.0
+    return None
+
+
+def _detect_poles(pts: List[Tuple[float, float]], expr: CompiledExpression, var: str,
+                  y_lo: float, y_hi: float) -> List[float]:
+    """مجانب قائم: قطب فرد (1/x)، قطب زوج (1/x^2) و مرز دامنه (ln x)."""
+    abs_vals = sorted(abs(y) for _, y in pts if math.isfinite(y))
+    if not abs_vals:
+        return []
+    p90 = percentile(abs_vals, 0.90) or 1.0
+    poles: List[float] = []
+    span = max(y_hi - y_lo, 1e-9)
+    thresh = max(6.0 * p90, 4.0 * span)
+    boundary_thresh = max(10.0, 2.0 * span)
+
+    def _add(px: float, tol: float) -> None:
+        if all(abs(px - q) > tol for q in poles):
+            poles.append(px)
+
+    for i in range(len(pts) - 1):
+        x1, y1 = pts[i]
+        x2, y2 = pts[i + 1]
+        f1, f2 = math.isfinite(y1), math.isfinite(y2)
+        if not f1 and f2:
+            px = _domain_boundary_pole(expr, var, x1, x2, boundary_thresh)
+            if px is not None:
+                _add(px, max((x2 - x1) * 0.6, 1e-5))
+            continue
+        if f1 and not f2:
+            px = _domain_boundary_pole(expr, var, x2, x1, boundary_thresh)
+            if px is not None:
+                _add(px, max((x2 - x1) * 0.6, 1e-5))
+            continue
+        if not (f1 and f2):
+            continue
+        odd_pole = (y1 * y2 < 0) and (max(abs(y1), abs(y2)) > thresh)
+        even_pole = False
+        if i > 0 and i + 2 < len(pts):
+            y0, y3 = pts[i - 1][1], pts[i + 2][1]
+            if (math.isfinite(y0) and math.isfinite(y3)
+                    and y1 * y2 > 0
+                    and max(abs(y1), abs(y2)) > thresh
+                    and (y1 - y0) * (y3 - y2) < 0):
+                even_pole = True
+        if odd_pole or even_pole:
+            lo, hi = x1, x2
+            for _ in range(36):
+                mid = (lo + hi) / 2.0
+                g = expr.evaluate({var: mid}, nan_on_error=True)
+                if not math.isfinite(g) or abs(g) > 1e12:
+                    lo = hi = mid
+                    break
+                if odd_pole:
+                    g1 = expr.evaluate({var: lo}, nan_on_error=True)
+                    if math.isfinite(g1) and g1 != 0 and g != 0 and (1.0 / g1) * (1.0 / g) < 0:
+                        hi = mid
+                    else:
+                        lo = mid
+                else:
+                    gl = expr.evaluate({var: (lo + mid) / 2.0}, nan_on_error=True)
+                    gr = expr.evaluate({var: (mid + hi) / 2.0}, nan_on_error=True)
+                    if not math.isfinite(gl) or (math.isfinite(gr) and abs(gl) >= abs(gr)):
+                        hi = mid
+                    else:
+                        lo = mid
+            _add((lo + hi) / 2.0, max((x2 - x1) * 0.6, 1e-5))
+    return poles
+
+
+def _detect_h_asymptotes(expr: CompiledExpression, var: str) -> List[float]:
+    out: List[float] = []
+    for sgn in (1.0, -1.0):
+        vals = []
+        ok = True
+        for mag in (1e4, 1e5, 1e6):
+            v = expr.evaluate({var: sgn * mag}, nan_on_error=True)
+            if not math.isfinite(v):
+                ok = False
+                break
+            vals.append(v)
+        if ok and abs(vals[2] - vals[1]) <= 1e-6 * max(1.0, abs(vals[2])):
+            if all(abs(vals[2] - prev) > 1e-5 for prev in out):
+                out.append(vals[2])
+    return out
+
+
+def _draw_mark(svg: SVG, kind: str, px: float, py: float, color: str, r: float = 3.4):
+    if kind == "*":
+        svg.circle(px, py, r, fill=color)
+    elif kind == "o":
+        svg.circle(px, py, r, fill="#ffffff", stroke=color, sw=1.8)
+    elif kind == "x":
+        svg.line(px - r, py - r, px + r, py + r, stroke=color, sw=1.8, cap="round")
+        svg.line(px - r, py + r, px + r, py - r, stroke=color, sw=1.8, cap="round")
+    elif kind == "+":
+        svg.line(px - r, py, px + r, py, stroke=color, sw=1.8, cap="round")
+        svg.line(px, py - r, px, py + r, stroke=color, sw=1.8, cap="round")
+    elif kind in ("square*", "square"):
+        svg.rect(px - r, py - r, 2 * r, 2 * r,
+                 fill=color if kind == "square*" else "#ffffff", stroke=color, sw=1.6)
+    elif kind == "triangle*":
+        svg.poly([(px, py - r * 1.2), (px - r * 1.1, py + r * 0.9), (px + r * 1.1, py + r * 0.9)],
+                 fill=color)
+
+
+# ----------------------------------------------------------------------------
+# رندرر نمودار 2بعدی
+# ----------------------------------------------------------------------------
+def build_plot2d_svg(code: str, width: int = 760, height: int = 500) -> SVG:
+    ax, series = parse_pgfplots(code)
+    if not series:
+        raise RenderError("هیچ دستور \\addplot معتبری در کد 2بعدی یافت نشد")
+
+    # --- محدوده x ---
+    xs_data: List[float] = []
+    for s in series:
+        if s.kind == "points":
+            xs_data.extend(p[0] for p in s.points)
+        elif s.kind == "param":
+            dom = s.domain or ax.domain
+            tmp = _sample_func(s.expr, s.variable, dom[0], dom[1], 80)
+            xs_data.extend(x for _, x in tmp if math.isfinite(x))
+    if ax.x_min is None or ax.x_max is None:
+        lo, hi = robust_range(xs_data, 0.05, clip_outliers=False)[:2] if xs_data else ax.domain
+        ax.x_min = lo if ax.x_min is None else ax.x_min
+        ax.x_max = hi if ax.x_max is None else ax.x_max
+    if ax.x_max <= ax.x_min:
+        ax.x_min, ax.x_max = ax.x_min - 1.0, ax.x_max + 1.0
+
+    # --- نمونه‌برداری اولیه ---
+    raw_series: List[List[Tuple[float, float]]] = []
+    for s in series:
+        if s.kind == "func":
+            dom = s.domain or ax.domain
+            n = s.samples or ax.samples
+            raw_series.append(_sample_func(s.expr, s.variable, dom[0], dom[1], min(n, 1200)))
+        elif s.kind == "param":
+            dom = s.domain or ax.domain
+            n = s.samples or max(ax.samples, 300)
+            ts = _sample_func(s.expr, s.variable, dom[0], dom[1], min(n, 2000))
+            ys = [s.expr_y.evaluate({s.variable: t}, nan_on_error=True) for t, _ in ts]
+            raw_series.append([(x, y) for (_, x), y in zip(ts, ys)])
+        else:
+            raw_series.append(list(s.points))
+
+    ys_all = [y for pts in raw_series for _, y in pts if math.isfinite(y)]
+    if ax.restrict_y:
+        ys_all = [y for y in ys_all if ax.restrict_y[0] <= y <= ax.restrict_y[1]] or ys_all
+
+    # --- بازه y (در فضای لگاریتمی برای ymode=log) ---
+    if ax.y_log:
+        pos = [y for y in ys_all if y > 0]
+        if not pos:
+            ax.y_log = False
+        else:
+            log_lo, log_hi, _ = robust_range([math.log10(y) for y in pos],
+                                             pad_frac=0.06, clip_outliers=True)
+            if ax.y_min is None or ax.y_min <= 0:
+                ax.y_min = 10.0 ** log_lo
+            if ax.y_max is None or ax.y_max <= 0:
+                ax.y_max = 10.0 ** log_hi
+    if not ax.y_log:
+        if ax.y_min is None or ax.y_max is None:
+            lo, hi, clipped = robust_range(ys_all)
+            ax.y_min = lo if ax.y_min is None else ax.y_min
+            ax.y_max = hi if ax.y_max is None else ax.y_max
+            if clipped:
+                logger.info("بازه y به‌دلیل مجانب/دورافتاده برش صدکی شد")
+    if ax.y_max <= ax.y_min:
+        ax.y_min, ax.y_max = ax.y_min - 1.0, ax.y_max + 1.0
+
+    # --- نگاشت مختصات ---
+    margin_l = 74.0 if ax.ylabel and not ax.axis_middle else 60.0
+    margin_r = 28.0
+    margin_t = 54.0 if ax.title else 36.0
+    margin_b = 52.0 if not ax.axis_middle else 34.0
+    pw = max(width - margin_l - margin_r, 60.0)
+    ph = max(height - margin_t - margin_b, 60.0)
+
+    y_to_internal = (lambda v: math.log10(v) if v > 0 else math.nan) if ax.y_log else (lambda v: v)
+    iy0, iy1 = y_to_internal(ax.y_min), y_to_internal(ax.y_max)
+    if not (math.isfinite(iy0) and math.isfinite(iy1)) or iy1 <= iy0:
+        ax.y_log = False
+        y_to_internal = lambda v: v
+        iy0, iy1 = ax.y_min, ax.y_max
+        if iy1 <= iy0:
+            iy0, iy1 = iy0 - 1.0, iy1 + 1.0
+
+    def sx(x: float) -> float:
+        return margin_l + (x - ax.x_min) / (ax.x_max - ax.x_min) * pw
+
+    def sy(y: float) -> float:
+        iv = y_to_internal(y)
+        if not math.isfinite(iv):
+            return math.nan
+        return margin_t + (1.0 - (iv - iy0) / (iy1 - iy0)) * ph
+
+    svg = SVG(width, height)
+    xt, xstep = nice_ticks(ax.x_min, ax.x_max, max(4, int(pw / 90)))
+    if ax.y_log:
+        yt = [10.0 ** k for k in range(int(math.floor(iy0)), int(math.ceil(iy1)) + 1)][:30]
+        yt = [v for v in yt if iy0 - 1e-9 <= math.log10(v) <= iy1 + 1e-9]
+        ystep = 1.0
+    else:
+        yt, ystep = nice_ticks(ax.y_min, ax.y_max, max(4, int(ph / 60)))
+
+    if ax.grid:
+        for v in xt:
+            px = sx(v)
+            svg.line(px, margin_t, px, margin_t + ph, stroke="#e2e8f0", sw=1.0, dash="3,3")
+        for v in yt:
+            py = sy(v)
+            if math.isfinite(py) and margin_t - 0.5 <= py <= margin_t + ph + 0.5:
+                svg.line(margin_l, py, margin_l + pw, py, stroke="#e2e8f0", sw=1.0, dash="3,3")
+
+    x0_vis = ax.x_min <= 0 <= ax.x_max
+    y0_vis = (not ax.y_log) and (ax.y_min <= 0 <= ax.y_max)
+    if ax.axis_middle:
+        x_axis_y = sy(0.0) if y0_vis else (margin_t + ph)
+        y_axis_x = sx(0.0) if x0_vis else margin_l
+        svg.line(margin_l, x_axis_y, margin_l + pw + 8, x_axis_y, stroke="#0f172a", sw=1.6)
+        svg.arrow_head(margin_l + pw + 10, x_axis_y, 0.0, "#0f172a", 8.0)
+        svg.line(y_axis_x, margin_t + ph, y_axis_x, margin_t - 8, stroke="#0f172a", sw=1.6)
+        svg.arrow_head(y_axis_x, margin_t - 10, -math.pi / 2.0, "#0f172a", 8.0)
+    else:
+        if x0_vis:
+            svg.line(sx(0), margin_t, sx(0), margin_t + ph, stroke="#94a3b8", sw=1.3)
+        if y0_vis:
+            svg.line(margin_l, sy(0), margin_l + pw, sy(0), stroke="#94a3b8", sw=1.3)
+
+    for vx in ax.vlines:
+        if ax.x_min <= vx <= ax.x_max:
+            svg.line(sx(vx), margin_t, sx(vx), margin_t + ph,
+                     stroke="#64748b", sw=1.2, dash="5,4", op=0.8)
+
+    # --- سری‌ها (clip + شکست در مجانب) ---
+    svg.clip_begin("plotarea", margin_l, margin_t, pw, ph)
+    pole_xs: List[float] = []
+    inline_label_data: List[Tuple[List[Tuple[float, float]], str, str]] = []
+
+    y_clip_lo = ax.y_min - 2.5 * (ax.y_max - ax.y_min)
+    y_clip_hi = ax.y_max + 2.5 * (ax.y_max - ax.y_min)
+    i_clip_lo = iy0 - 2.5 * (iy1 - iy0)
+    i_clip_hi = iy1 + 2.5 * (iy1 - iy0)
+
+    for i, s in enumerate(series):
+        color = to_hex(s.color, i)
+        pts = raw_series[i]
+        series_poles: List[float] = []
+        if s.kind == "func":
+            dom = s.domain or ax.domain
+            pts = [(x, y) for x, y in pts if dom[0] - 1e-12 <= x <= dom[1] + 1e-12]
+            pts = _refine(pts, s.expr, s.variable, sx, sy)
+            series_poles = _detect_poles(pts, s.expr, s.variable, ax.y_min, ax.y_max)
+            pole_xs.extend(series_poles)
+            for hv in _detect_h_asymptotes(s.expr, s.variable):
+                py = sy(hv)
+                if math.isfinite(py) and margin_t <= py <= margin_t + ph:
+                    svg.line(margin_l, py, margin_l + pw, py, stroke=color,
+                             sw=1.1, dash="8,5", op=0.55)
+
+        if s.only_marks:
+            px_pts: List[Tuple[float, float]] = []
+            for x, y in pts:
+                if math.isfinite(x) and math.isfinite(y):
+                    py = sy(y)
+                    if math.isfinite(py):
+                        px = sx(x)
+                        _draw_mark(svg, s.mark or "*", px, py, color)
+                        px_pts.append((px, py))
+            if s.label:
+                inline_label_data.append((px_pts, s.label, color))
+            continue
+
+        cmds: List[str] = []
+        px_pts_vis: List[Tuple[float, float]] = []
+        pen = False
+        prev_out: Optional[int] = None
+        prev_x: Optional[float] = None
+
+        for x, y in pts:
+            if not (math.isfinite(x) and math.isfinite(y)):
+                pen = False
+                prev_out = None
+                prev_x = None
+                continue
+            if ax.y_log and y <= 0:
+                pen = False
+                prev_out = None
+                prev_x = None
+                continue
+            if prev_x is not None and any(min(prev_x, x) <= pxv <= max(prev_x, x)
+                                          for pxv in series_poles):
+                pen = False
+            prev_x = x
+
+            if ax.y_log:
+                iv = math.log10(y)
+                out_side = 1 if iv > i_clip_hi else (-1 if iv < i_clip_lo else None)
+            else:
+                out_side = 1 if y > y_clip_hi else (-1 if y < y_clip_lo else None)
+            if out_side is not None and prev_out is not None:
+                pen = False
+                prev_out = out_side
+                continue
+
+            yc = clamp(y, y_clip_lo, y_clip_hi) if not ax.y_log else y
+            py = sy(yc)
+            if not math.isfinite(py):
+                pen = False
+                prev_out = None
+                continue
+            px = clamp(sx(x), -2000.0, width + 2000.0)
+            py = clamp(py, -2000.0, height + 2000.0)
+            cmds.append(f"{'M' if not pen else 'L'} {px:.2f} {py:.2f}")
+            pen = True
+            prev_out = out_side
+            if margin_l <= px <= margin_l + pw and margin_t <= py <= margin_t + ph:
+                px_pts_vis.append((px, py))
+
+        if cmds:
+            svg.path(" ".join(cmds), stroke=color, sw=s.line_width, dash=s.dash)
+        if s.mark:
+            step_m = max(1, len(pts) // 60)
+            for j in range(0, len(pts), step_m):
+                x, y = pts[j]
+                if math.isfinite(y):
+                    py = sy(y)
+                    if math.isfinite(py) and margin_t - 5 <= py <= margin_t + ph + 5:
+                        _draw_mark(svg, s.mark, sx(x), py, color, r=3.0)
+        if s.label:
+            inline_label_data.append((px_pts_vis, s.label, color))
+
+    for pxv in pole_xs:
+        if ax.x_min <= pxv <= ax.x_max:
+            svg.line(sx(pxv), margin_t, sx(pxv), margin_t + ph,
+                     stroke="#dc2626", sw=1.1, dash="7,5", op=0.6)
+    svg.clip_end()
+
+    # --- قاب و تیک‌ها ---
+    if ax.frame:
+        svg.rect(margin_l, margin_t, pw, ph, stroke="#0f172a", sw=1.5)
+
+    x_tick_y = sy(0.0) if (ax.axis_middle and y0_vis) else (margin_t + ph)
+    y_tick_x = sx(0.0) if (ax.axis_middle and x0_vis) else margin_l
+
+    for v in xt:
+        if ax.axis_middle and abs(v) < 1e-12:
+            continue
+        px = sx(v)
+        svg.line(px, x_tick_y, px, x_tick_y + 5, stroke="#0f172a", sw=1.2)
+        svg.text(px, x_tick_y + 18, fmt_num(v, xstep), size=10.5, anchor="middle",
+                 fill="#334155", halo=2.0)
+
+    for v in yt:
+        if ax.axis_middle and abs(v) < 1e-12:
+            continue
+        py = sy(v)
+        if not math.isfinite(py) or not (margin_t - 0.5 <= py <= margin_t + ph + 0.5):
+            continue
+        svg.line(y_tick_x - 5, py, y_tick_x, py, stroke="#0f172a", sw=1.2)
+        lbl = f"10^{{{int(round(math.log10(v)))}}}" if ax.y_log else fmt_num(v, ystep)
+        svg.text(y_tick_x - 8, py + 4, lbl, size=10.5, anchor="end",
+                 fill="#334155", halo=2.0, math_fmt=ax.y_log)
+
+    if ax.axis_middle:
+        svg.text(margin_l + pw + 12, x_tick_y + 4, ax.xlabel, size=12.5, anchor="start",
+                 fill="#0f172a", weight="bold", math_fmt=True)
+        svg.text(y_tick_x, margin_t - 15, ax.ylabel, size=12.5, anchor="middle",
+                 fill="#0f172a", weight="bold", math_fmt=True)
+    else:
+        svg.text(margin_l + pw / 2, height - 12, ax.xlabel, size=12.5, anchor="middle",
+                 fill="#0f172a", weight="bold", math_fmt=True)
+        svg.text(18, margin_t + ph / 2, ax.ylabel, size=12.5, anchor="middle",
+                 fill="#0f172a", weight="bold", rotate=-90, math_fmt=True)
+
+    if ax.title:
+        svg.text(margin_l + pw / 2, 24, ax.title, size=14.5, anchor="middle",
+                 fill="#0f172a", weight="bold", math_fmt=True)
+
+    # --- برچسب درون‌منحنی یا Legend ---
+    if ax.inline_labels and inline_label_data:
+        _place_inline_curve_labels(svg, inline_label_data, margin_l, margin_t, pw, ph)
+    else:
+        entries = [(to_hex(s.color, i), s.label, s.mark, s.dash)
+                   for i, s in enumerate(series) if s.label]
+        if entries:
+            fs = 11.2
+            w_box = max(_visible_text_len(e[1]) for e in entries) * fs * 0.62 + 54
+            h_box = len(entries) * (fs + 9) + 12
+            pos = ax.legend_pos
+            bx = margin_l + pw - w_box - 10 if "west" not in pos else margin_l + 10
+            by = margin_t + 10 if pos.startswith("north") else margin_t + ph - h_box - 10
+            svg.rect(bx, by, w_box, h_box, fill="#ffffff", stroke="#cbd5e1",
+                     sw=1.2, rx=6, op=0.94)
+            for r_idx, (col, lab, mk, dash) in enumerate(entries):
+                yy = by + 15 + r_idx * (fs + 9)
+                svg.line(bx + 8, yy - 4, bx + 34, yy - 4, stroke=col, sw=2.4, dash=dash)
+                if mk:
+                    _draw_mark(svg, mk, bx + 21, yy - 4, col, r=3.0)
+                svg.text(bx + 40, yy, lab, size=fs, fill="#0f172a", math_fmt=True)
+    return svg
+
+
+def render_plot2d(code: str, width: int = 760, height: int = 500, dpi: int = 150) -> bytes:
+    return svg_to_png(build_plot2d_svg(code, width, height).finish(), dpi)
+
+
+# ----------------------------------------------------------------------------
+# بخش ۲: موتور منحنی‌های قطبی با تشخیص خودکار دوره گویا
+# ----------------------------------------------------------------------------
+def _lcm(a: int, b: int) -> int:
+    return a * b // math.gcd(a, b) if a and b else max(a, b, 1)
+
+
+def detect_polar_period(expr: CompiledExpression, var: str = "theta") -> float:
+    """دوره بسته‌شدن منحنی قطبی r(θ) برای فرکانس‌های گویا.
+
+    sin(2.5θ) → 5/2 → 4π ؛ 2+sin(2.4θ) → 12/5 → 10π ؛ sin(8θ/5) → 8/5 → 10π
+    """
+    denoms: List[int] = [1]
+
+    def _eval_sub(sub_node: Any, val: float) -> float:
+        try:
+            return CompiledExpression(expr.source, sub_node, (var,)).evaluate(
+                {var: val}, nan_on_error=True)
+        except Exception:
+            return math.nan
+
+    def _walk(nd: Any) -> None:
+        c = nd.__class__
+        if c is _Call and nd.name in ("sin", "cos", "tan", "sec", "csc", "cot") and len(nd.args) == 1:
+            arg = nd.args[0]
+            v0, v1, v2 = _eval_sub(arg, 0.0), _eval_sub(arg, 1.0), _eval_sub(arg, 2.0)
+            if math.isfinite(v0) and math.isfinite(v1) and math.isfinite(v2):
+                k = v1 - v0
+                if abs((v2 - v1) - k) < 1e-6 and abs(k) > 1e-6:
+                    fr = fractions.Fraction(abs(k)).limit_denominator(48)
+                    if abs(abs(k) - float(fr)) < 1e-5:
+                        denoms.append(fr.denominator)
+        if c is _Bin:
+            _walk(nd.left)
+            _walk(nd.right)
+        elif c is _Un:
+            _walk(nd.operand)
+        elif c is _Call:
+            for a in nd.args:
+                _walk(a)
+
+    _walk(expr.root)
+    q_lcm = 1
+    for d in denoms:
+        q_lcm = _lcm(q_lcm, d)
+        if q_lcm > 12:
+            q_lcm = 12
+            break
+    return 2.0 * math.pi * q_lcm
+
+
+def build_polar_svg(code: str, width: int = 680, height: int = 640) -> SVG:
+    """رندر منحنی قطبی (plot-polar): دوره خودکار، شعاع منفی، شبکه دایره‌ای."""
+    clean = _strip_tex_line_comments(code).strip()
+    title = ""
+    t_max_override: Optional[float] = None
+    curves: List[Tuple[CompiledExpression, str, Optional[str], Optional[str]]] = []
+
+    if clean.startswith("{") and '"curves"' in clean:
+        spec = json.loads(clean)
+        title = str(spec.get("title", ""))
+        if "theta_max" in spec:
+            t_max_override = _opt_value_num(str(spec["theta_max"]))
+        for item in spec.get("curves", []):
+            if isinstance(item, str):
+                curves.append((compile_expression(item),
+                               _EXPR_PREFIX_RE.sub("", item, count=1).strip(), None, None))
+            elif isinstance(item, dict):
+                ex = str(item.get("expr") or item.get("r") or "")
+                curves.append((compile_expression(ex), str(item.get("label") or ex),
+                               item.get("color"), item.get("dash")))
+    else:
+        for ln in clean.splitlines():
+            s = ln.strip().rstrip(";")
+            if not s or s.startswith(r"\begin") or s.startswith(r"\end"):
+                continue
+            m_t = re.match(r"^title\s*[:=]\s*(.+)$", s, re.I)
+            if m_t:
+                title = m_t.group(1).strip().strip("{}")
+                continue
+            m_dom = re.match(r"^(?:domain|theta_max)\s*[:=]\s*(.+)$", s, re.I)
+            if m_dom:
+                val = m_dom.group(1).split(":")[-1].strip()
+                t_max_override = _opt_value_num(val)
+                continue
+            s = re.sub(r"^\\addplot\s*(?:\[[^\]]*\])?\s*", "", s)
+            lbl = _EXPR_PREFIX_RE.sub("", s, count=1).strip()
+            curves.append((compile_expression(s), lbl, None, None))
+
+    if not curves:
+        raise RenderError("هیچ معادله قطبی معتبری در بلوک plot-polar یافت نشد")
+
+    sampled: List[Tuple[List[Tuple[float, float]], str, str, Optional[str]]] = []
+    max_r = 0.0
+    for idx, (ex, lbl, col, dash) in enumerate(curves):
+        var = "theta" if "theta" in ex.variables else (ex.variables[0] if ex.variables else "theta")
+        period = t_max_override if (t_max_override and t_max_override > 0) else detect_polar_period(ex, var)
+        n_pts = int(clamp(round(period / (2.0 * math.pi) * 360), 360, 4000))
+        pts: List[Tuple[float, float]] = []
+        for k in range(n_pts + 1):
+            th = period * k / n_pts
+            rv = ex.evaluate({var: th}, nan_on_error=True)
+            if math.isfinite(rv):
+                # شعاع منفی به‌طور طبیعی روی جهت θ+π تصویر می‌شود
+                pts.append((rv * math.cos(th), rv * math.sin(th)))
+                max_r = max(max_r, abs(rv))
+            else:
+                pts.append((math.nan, math.nan))
+        sampled.append((pts, lbl, to_hex(col, idx), dash))
+
+    if max_r < 1e-9:
+        max_r = 1.0
+    r_ticks, r_step = nice_ticks(0.0, max_r * 1.06, 5)
+    r_lim = max(r_ticks[-1] if r_ticks else max_r * 1.06, max_r * 1.04)
+
+    svg = SVG(width, height)
+    top_pad = 48.0 if title else 24.0
+    cx = width / 2.0
+    cy = top_pad + (height - top_pad - 36.0) / 2.0
+    rad_px = max(min(width - 110.0, height - top_pad - 90.0) / 2.0, 40.0)
+
+    for rt in r_ticks:
+        if rt <= 0:
+            continue
+        rp = (rt / r_lim) * rad_px
+        svg.circle(cx, cy, rp, stroke="#cbd5e1", sw=0.95,
+                   dash="3,3" if rt < r_lim * 0.99 else None)
+        svg.text(cx + rp * 0.707 + 4, cy - rp * 0.707 - 3, fmt_num(rt, r_step),
+                 size=9.5, fill="#64748b", halo=2.0)
+
+    for deg in range(0, 360, 30):
+        ang = math.radians(deg)
+        ex_x = cx + rad_px * math.cos(ang)
+        ex_y = cy - rad_px * math.sin(ang)
+        svg.line(cx, cy, ex_x, ex_y,
+                 stroke="#e2e8f0" if deg % 90 else "#94a3b8",
+                 sw=1.0 if deg % 90 else 1.2)
+        lx = cx + (rad_px + 18.0) * math.cos(ang)
+        ly = cy - (rad_px + 18.0) * math.sin(ang) + 4.0
+        svg.text(lx, ly, f"{deg}°", size=10.0, anchor="middle", fill="#475569")
+
+    svg.circle(cx, cy, rad_px, stroke="#334155", sw=1.4)
+
+    for pts, lbl, col, dash in sampled:
+        cmds: List[str] = []
+        pen = False
+        for xv, yv in pts:
+            if not (math.isfinite(xv) and math.isfinite(yv)):
+                pen = False
+                continue
+            px = cx + (xv / r_lim) * rad_px
+            py = cy - (yv / r_lim) * rad_px
+            cmds.append(f"{'M' if not pen else 'L'} {px:.2f} {py:.2f}")
+            pen = True
+        if cmds:
+            svg.path(" ".join(cmds), stroke=col, sw=2.3, dash=dash)
+
+    if title:
+        svg.text(width / 2.0, 26, title, size=14.5, anchor="middle",
+                 weight="bold", fill="#0f172a", math_fmt=True)
+    if len(sampled) == 1 and not title:
+        svg.text(width / 2.0, height - 12, f"r(θ) = {sampled[0][1]}", size=12.0,
+                 anchor="middle", fill="#0f172a", math_fmt=True)
+    return svg
+
+
+def render_polar(code: str, width: int = 680, height: int = 640, dpi: int = 150) -> bytes:
+    return svg_to_png(build_polar_svg(code, width, height).finish(), dpi)
+
+
+# ----------------------------------------------------------------------------
+# بخش ۳: نمودارهای چندپنلی همگام (plot-multi) و محورهای مایل (plot-oblique)
+# ----------------------------------------------------------------------------
+def build_multi_panel_svg(code: str, width: int = 760, height: int = 0) -> SVG:
+    """چندپنلی با محور X مشترک و خطوط مرجع عمودی (JSON).
+
+    کلیدها: title, xlabel, ylabel, domain, vlines, panel_height,
+    panels:[{label, expr|points, color, peak, ymin, ymax, samples}]
+    """
+    spec = json.loads(code.strip())
+    panels = spec.get("panels") or []
+    if not panels:
+        raise RenderError("بلوک plot-multi حداقل به یک پنل در کلید panels نیاز دارد")
+
+    title = str(spec.get("title", ""))
+    xlabel = str(spec.get("xlabel", "x"))
+    ylabel = str(spec.get("ylabel", ""))
+    dom = spec.get("domain", [0.0, 10.0])
+    x_min, x_max = float(dom[0]), float(dom[1])
+    if x_max <= x_min:
+        x_min, x_max = x_min - 1.0, x_max + 1.0
+    vlines = [float(v) for v in (spec.get("vlines") or [])]
+    n_p = len(panels)
+    panel_h = float(spec.get("panel_height", 130))
+    gap = 12.0
+    margin_l, margin_r = 68.0, 24.0
+    margin_t = 48.0 if title else 20.0
+    margin_b = 50.0
+    total_h = height if height > 0 else int(margin_t + margin_b + n_p * panel_h + (n_p - 1) * gap)
+    pw = max(width - margin_l - margin_r, 60.0)
+    svg = SVG(width, total_h)
+
+    xt, xstep = nice_ticks(x_min, x_max, 7)
+
+    def sx(x: float) -> float:
+        return margin_l + (x - x_min) / (x_max - x_min) * pw
+
+    for p_idx, pspec in enumerate(panels):
+        top = margin_t + p_idx * (panel_h + gap)
+        pts: List[Tuple[float, float]] = []
+        if "points" in pspec:
+            pts = [(float(a), float(b)) for a, b in pspec["points"]]
+        elif "expr" in pspec:
+            ex = compile_expression(str(pspec["expr"]))
+            var = ex.variables[0] if ex.variables else "x"
+            pts = _sample_func(ex, var, x_min, x_max, int(pspec.get("samples", 240)))
+        ys = [y for _, y in pts if math.isfinite(y)]
+        y_lo = float(pspec["ymin"]) if "ymin" in pspec else (min(ys) if ys else 0.0)
+        if "ymax" in pspec:
+            y_hi = float(pspec["ymax"])
+        elif ys:
+            y_hi = max(ys) + 0.12 * max(max(ys) - y_lo, 1e-6)
+        else:
+            y_hi = 1.0
+        if y_hi <= y_lo:
+            y_hi = y_lo + 1.0
+
+        def sy(y: float, _top=top, _lo=y_lo, _hi=y_hi) -> float:
+            return _top + (1.0 - (y - _lo) / (_hi - _lo)) * panel_h
+
+        svg.rect(margin_l, top, pw, panel_h, fill="#ffffff", stroke="#334155", sw=1.2)
+        for vx in xt:
+            svg.line(sx(vx), top, sx(vx), top + panel_h, stroke="#e2e8f0", sw=0.85, dash="3,3")
+        for vl in vlines:
+            if x_min <= vl <= x_max:
+                svg.line(sx(vl), top, sx(vl), top + panel_h,
+                         stroke="#64748b", sw=1.1, dash="5,4")
+
+        col = to_hex(pspec.get("color"), p_idx)
+        cmds: List[str] = []
+        pen = False
+        for xv, yv in pts:
+            if not (math.isfinite(xv) and math.isfinite(yv)):
+                pen = False
+                continue
+            cmds.append(f"{'M' if not pen else 'L'} {sx(xv):.2f} {clamp(sy(yv), top, top + panel_h):.2f}")
+            pen = True
+        if cmds:
+            svg.path(" ".join(cmds), stroke=col, sw=2.1)
+
+        if "peak" in pspec:
+            pk = float(pspec["peak"])
+            if x_min <= pk <= x_max:
+                svg.line(sx(pk), top, sx(pk), top + panel_h,
+                         stroke=col, sw=1.1, dash="4,3", op=0.8)
+
+        badge = str(pspec.get("label", f"({chr(97 + p_idx % 26)})"))
+        svg.text_bg(margin_l + pw - 10, top + 18, badge, size=10.5,
+                    anchor="end", fill="#0f172a", border="#cbd5e1")
+
+        yt_p, ystep_p = nice_ticks(y_lo, y_hi, 3)
+        for vy in yt_p:
+            py = sy(vy)
+            if top + 6 <= py <= top + panel_h - 4:
+                svg.line(margin_l - 4, py, margin_l, py, stroke="#334155", sw=1.0)
+                svg.text(margin_l - 7, py + 3.5, fmt_num(vy, ystep_p),
+                         size=9.2, anchor="end", fill="#475569")
+
+    bottom_y = margin_t + n_p * panel_h + (n_p - 1) * gap
+    for vx in xt:
+        px = sx(vx)
+        svg.line(px, bottom_y, px, bottom_y + 5, stroke="#0f172a", sw=1.2)
+        svg.text(px, bottom_y + 18, fmt_num(vx, xstep), size=10.5,
+                 anchor="middle", fill="#334155")
+
+    svg.text(margin_l + pw / 2.0, total_h - 10, xlabel, size=12.5,
+             anchor="middle", weight="bold", fill="#0f172a", math_fmt=True)
+    if ylabel:
+        svg.text(18, margin_t + (bottom_y - margin_t) / 2.0, ylabel, size=12.5,
+                 anchor="middle", weight="bold", fill="#0f172a", rotate=-90, math_fmt=True)
+    if title:
+        svg.text(margin_l + pw / 2.0, 26, title, size=14.5, anchor="middle",
+                 weight="bold", fill="#0f172a", math_fmt=True)
+    return svg
+
+
+def build_oblique_svg(code: str, width: int = 680, height: int = 600) -> SVG:
+    """محورهای مایل غیراورتوگونال (JSON).
+
+    کلیدها: angle_deg, xlabel, ylabel, title, grid_range:[g0,g1],
+    points:[{u,v,label,dual,color}], polygons:[[[u,v],...],...]
+    """
+    spec = json.loads(code.strip())
+    angle = math.radians(float(spec.get("angle_deg", 60.0)))
+    e1 = (1.0, 0.0)
+    e2 = (math.cos(angle), math.sin(angle))
+    gr = spec.get("grid_range", [-2, 2])
+    g0, g1 = int(gr[0]), int(gr[1])
+    if g1 <= g0:
+        g1 = g0 + 1
+    title = str(spec.get("title", ""))
+    xlabel = str(spec.get("xlabel", "I_3"))
+    ylabel = str(spec.get("ylabel", "Y"))
+
+    def uv_to_xy(u: float, v: float) -> Tuple[float, float]:
+        return (u * e1[0] + v * e2[0], u * e1[1] + v * e2[1])
+
+    pts_spec = spec.get("points") or []
+    all_xy = [uv_to_xy(u, v) for u in (g0, g1) for v in (g0, g1)]
+    for pt in pts_spec:
+        all_xy.append(uv_to_xy(float(pt["u"]), float(pt["v"])))
+
+    xs = [p[0] for p in all_xy]
+    ys = [p[1] for p in all_xy]
+    span = max(max(xs) - min(xs), max(ys) - min(ys), 1.0)
+    pad = 85.0
+    scale = min(width - 2 * pad, height - 2 * pad) / span
+    cx = width / 2.0 - ((min(xs) + max(xs)) / 2.0) * scale
+    cy = height / 2.0 + ((min(ys) + max(ys)) / 2.0) * scale
+
+    def to_px(u: float, v: float) -> Tuple[float, float]:
+        x, y = uv_to_xy(u, v)
+        return (cx + x * scale, cy - y * scale)
+
+    svg = SVG(width, height)
+
+    for k in range(g0, g1 + 1):
+        p1, p2 = to_px(g0, k), to_px(g1, k)
+        svg.line(p1[0], p1[1], p2[0], p2[1], stroke="#e2e8f0", sw=1.0, dash="4,3")
+        q1, q2 = to_px(k, g0), to_px(k, g1)
+        svg.line(q1[0], q1[1], q2[0], q2[1], stroke="#e2e8f0", sw=1.0, dash="4,3")
+
+    a1, a2 = to_px(g0 - 0.3, 0), to_px(g1 + 0.4, 0)
+    svg.line(a1[0], a1[1], a2[0], a2[1], stroke="#334155", sw=1.6)
+    svg.arrow_head(a2[0], a2[1], 0.0, "#334155", 8.5)
+    svg.text(a2[0] + 10, a2[1] + 4, xlabel, size=12.0, weight="bold",
+             fill="#0f172a", math_fmt=True)
+
+    b1, b2 = to_px(0, g0 - 0.3), to_px(0, g1 + 0.4)
+    svg.line(b1[0], b1[1], b2[0], b2[1], stroke="#334155", sw=1.6)
+    svg.arrow_head(b2[0], b2[1], math.atan2(b2[1] - b1[1], b2[0] - b1[0]), "#334155", 8.5)
+    svg.text(b2[0] + 8, b2[1] - 6, ylabel, size=12.0, weight="bold",
+             fill="#0f172a", math_fmt=True)
+
+    for poly in (spec.get("polygons") or []):
+        ppts = [to_px(float(p[0]), float(p[1])) for p in poly]
+        svg.poly(ppts, fill="none", stroke="#0072b2", sw=1.8)
+
+    boxes: List[_LabelBox] = []
+    for idx, pt in enumerate(pts_spec):
+        px, py = to_px(float(pt["u"]), float(pt["v"]))
+        col = to_hex(pt.get("color"), idx)
+        if pt.get("dual"):
+            svg.circle(px, py, 9.0, fill="#ffffff", stroke=col, sw=2.0)
+            svg.circle(px, py, 4.5, fill=col)
+        else:
+            svg.circle(px, py, 5.2, fill=col, stroke="#ffffff", sw=1.2)
+        lbl = str(pt.get("label", ""))
+        if lbl:
+            w_est = _visible_text_len(lbl) * 11.0 * 0.62 + 10.0
+            boxes.append(_LabelBox(px + 14.0, py - 14.0, w_est, 18.0, lbl, "#0f172a", px, py))
+
+    _resolve_label_collisions(boxes, 12.0, width - 12.0, 36.0, height - 12.0)
+    for b in boxes:
+        svg.text_bg(b.x, b.y + 4.0, b.text, size=11.0, fill=b.color, weight="bold")
+
+    if title:
+        svg.text(width / 2.0, 26, title, size=14.5, anchor="middle",
+                 weight="bold", fill="#0f172a", math_fmt=True)
+    return svg
+
+
+# ----------------------------------------------------------------------------
+# بخش ۴: رندرر سه‌بعدی (صریح، پارامتری، منحنی و ضمنی F(x,y,z)=0)
+# ----------------------------------------------------------------------------
+@dataclass
+class Surface3D:
+    kind: str = "z"                    # 'z' | 'param' | 'line' | 'implicit'
+    fz: Optional[CompiledExpression] = None
+    fx: Optional[CompiledExpression] = None
+    fy: Optional[CompiledExpression] = None
+    points: List[Tuple[float, float, float]] = field(default_factory=list)
+    xdom: Tuple[float, float] = (-5.0, 5.0)
+    ydom: Tuple[float, float] = (-5.0, 5.0)
+    zdom: Tuple[float, float] = (-5.0, 5.0)
+    samples: int = 40
+    title: str = ""
+    colormap_name: str = "viridis"
+    equal_aspect: bool = False
+    alpha: float = 0.92
+
+
+_ADDPLOT3_RE = re.compile(r"\\addplot3\s*(\[[^\]]*\])?", re.IGNORECASE)
+
+
+def parse_3d(code: str, force_implicit: bool = False) -> Surface3D:
+    surf = Surface3D()
+    clean = _strip_tex_line_comments(code).strip()
+
+    # آپشن‌های \begin{axis}[...] + حذف \end{axis}
+    m_ax = re.search(r"\\begin\{axis\}\s*(\[[^\]]*\])?", clean, re.I)
+    opt_chunks: List[str] = []
+    if m_ax:
+        if m_ax.group(1):
+            opt_chunks.append(m_ax.group(1)[1:-1])
+        end = clean.find(r"\end{axis}", m_ax.end())
+        clean = clean[m_ax.end(): end if end != -1 else len(clean)].strip()
+
+    m = _ADDPLOT3_RE.search(clean)
+    chunk = clean
+    if m:
+        if m.group(1):
+            opt_chunks.append(m.group(1)[1:-1])
+        chunk = clean[m.end():]
+    else:
+        m_hdr = re.match(r"^\s*\[([^\]]*)\](.*)", clean, re.S)
+        if m_hdr:
+            opt_chunks.append(m_hdr.group(1))
+            chunk = m_hdr.group(2).strip()
+
+    for opt_str in opt_chunks:
+        for part in _split_top(opt_str):
+            k, _, v = part.partition("=")
+            k, v = k.strip().lower(), v.strip().strip("{}")
+            if k == "domain":
+                mm = re.match(r"^([^:]+):([^:]+)$", v)
+                if mm:
+                    a, b = _opt_value_num(mm.group(1)), _opt_value_num(mm.group(2))
+                    if a is not None and b is not None and b > a:
+                        surf.xdom = (a, b)
+                        surf.ydom = (a, b)
+                        surf.zdom = (a, b)
+            elif k in ("y domain", "ydomain"):
+                mm = re.match(r"^([^:]+):([^:]+)$", v)
+                if mm:
+                    a, b = _opt_value_num(mm.group(1)), _opt_value_num(mm.group(2))
+                    if a is not None and b is not None and b > a:
+                        surf.ydom = (a, b)
+            elif k in ("z domain", "zdomain"):
+                mm = re.match(r"^([^:]+):([^:]+)$", v)
+                if mm:
+                    a, b = _opt_value_num(mm.group(1)), _opt_value_num(mm.group(2))
+                    if a is not None and b is not None and b > a:
+                        surf.zdom = (a, b)
+            elif k == "samples":
+                vv = _opt_value_num(v)
+                if vv:
+                    surf.samples = int(clamp(vv, 8, 96))
+            elif k == "title":
+                surf.title = v
+            elif k in ("colormap", "cmap"):
+                surf.colormap_name = v
+            elif k in ("equal aspect", "axis equal"):
+                surf.equal_aspect = v.lower() in ("", "true", "1", "yes")
+            elif k == "alpha":
+                vv = _opt_value_num(v)
+                if vv is not None:
+                    surf.alpha = clamp(vv, 0.25, 1.0)
+
+    m_coord = re.search(r"coordinates\s*\{", chunk, re.I)
+    if m_coord:
+        try:
+            src, _ = _match_brace(chunk, m_coord.end() - 1)
+        except EvalError:
+            src = ""
+        pts = []
+        for trip in re.findall(r"\(\s*([^,()]+),\s*([^,()]+),\s*([^,()]+)\s*\)", src):
+            try:
+                pts.append((float(trip[0]), float(trip[1]), float(trip[2])))
+            except ValueError:
+                continue
+        if pts:
+            surf.kind = "line"
+            surf.points = pts
+            return surf
+
+    groups: List[str] = []
+    i = chunk.find("{")
+    while i != -1 and len(groups) < 3:
+        try:
+            g, j = _match_brace(chunk, i)
+        except EvalError:
+            break
+        groups.append(g)
+        i = chunk.find("{", j)
+
+    if len(groups) >= 3 and not force_implicit:
+        try:
+            surf.fx = compile_expression(groups[0])
+            surf.fy = compile_expression(groups[1])
+            surf.fz = compile_expression(groups[2])
+            surf.kind = "param"
+            return surf
+        except EvalError:
+            pass
+
+    expr_src = groups[0] if groups else chunk.strip().rstrip(";")
+    if not expr_src:
+        expr_src = "sin(sqrt(x^2+y^2))"
+    comp = compile_expression(expr_src)
+    surf.fz = comp
+    if force_implicit or ("z" in comp.variables):
+        surf.kind = "implicit"
+        surf.equal_aspect = True
+    else:
+        surf.kind = "z"
+    return surf
+
+
+def _project_factory(azim_deg: float, elev_deg: float):
+    az = math.radians(azim_deg)
+    el = math.radians(elev_deg)
+    ca, sa = math.cos(az), math.sin(az)
+    ce, se = math.cos(el), math.sin(el)
+
+    def project(x: float, y: float, z: float) -> Tuple[float, float, float]:
+        x1 = x * ca + y * sa
+        y1 = -x * sa + y * ca
+        sx_ = x1
+        sy_ = y1 * se + z * ce
+        depth = y1 * ce - z * se
+        return sx_, sy_, depth
+
+    return project
+
+
+# تجزیه Kuhn هر مکعب به ۶ چهاروجهی (سازگار در مرز مکعب‌های همسایه)
+_KUHN_TETS: Tuple[Tuple[int, int, int, int], ...] = (
+    (0, 1, 2, 6),
+    (0, 3, 2, 6),
+    (0, 3, 7, 6),
+    (0, 4, 7, 6),
+    (0, 4, 5, 6),
+    (0, 1, 5, 6),
+)
+
+
+def _extract_implicit_tris(
+    expr: CompiledExpression,
+    xdom: Tuple[float, float],
+    ydom: Tuple[float, float],
+    zdom: Tuple[float, float],
+    n_grid: int,
+) -> List[Tuple[Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float]]]:
+    """استخراج شبکه مثلثی سطح ضمنی F(x,y,z)=0 با Kuhn Marching Tetrahedra."""
+    n = int(clamp(n_grid, 10, 26))      # محدودیت ایمن O(N^3)
+    xs = [xdom[0] + (xdom[1] - xdom[0]) * i / (n - 1) for i in range(n)]
+    ys = [ydom[0] + (ydom[1] - ydom[0]) * j / (n - 1) for j in range(n)]
+    zs = [zdom[0] + (zdom[1] - zdom[0]) * k / (n - 1) for k in range(n)]
+
+    grid = [
+        [[expr.evaluate({"x": xs[i], "y": ys[j], "z": zs[k]}, nan_on_error=True)
+          for i in range(n)] for j in range(n)]
+        for k in range(n)
+    ]
+
+    def interp(p1, f1, p2, f2):
+        denom = f1 - f2
+        t = 0.5 if abs(denom) < 1e-12 else f1 / denom
+        return (
+            p1[0] + t * (p2[0] - p1[0]),
+            p1[1] + t * (p2[1] - p1[1]),
+            p1[2] + t * (p2[2] - p1[2]),
+        )
+
+    tris: List[Tuple[Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float]]] = []
+    for k in range(n - 1):
+        z0, z1 = zs[k], zs[k + 1]
+        for j in range(n - 1):
+            y0, y1 = ys[j], ys[j + 1]
+            for i in range(n - 1):
+                x0, x1 = xs[i], xs[i + 1]
+                vals = (
+                    grid[k][j][i],
+                    grid[k][j][i + 1],
+                    grid[k][j + 1][i + 1],
+                    grid[k][j + 1][i],
+                    grid[k + 1][j][i],
+                    grid[k + 1][j][i + 1],
+                    grid[k + 1][j + 1][i + 1],
+                    grid[k + 1][j + 1][i],
+                )
+                if not all(math.isfinite(v) for v in vals):
+                    continue
+                if all(v >= 0 for v in vals) or all(v < 0 for v in vals):
+                    continue
+                pts = (
+                    (x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0),
+                    (x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1),
+                )
+                for a, b, c, d in _KUHN_TETS:
+                    pos = [(pts[idx], vals[idx]) for idx in (a, b, c, d) if vals[idx] >= 0.0]
+                    neg = [(pts[idx], vals[idx]) for idx in (a, b, c, d) if vals[idx] < 0.0]
+                    lp = len(pos)
+                    if lp == 0 or lp == 4:
+                        continue
+                    if lp == 1:
+                        p0, fp0 = pos[0]
+                        t0 = interp(p0, fp0, neg[0][0], neg[0][1])
+                        t1 = interp(p0, fp0, neg[1][0], neg[1][1])
+                        t2 = interp(p0, fp0, neg[2][0], neg[2][1])
+                        tris.append((t0, t1, t2))
+                    elif lp == 3:
+                        n0, fn0 = neg[0]
+                        t0 = interp(n0, fn0, pos[0][0], pos[0][1])
+                        t1 = interp(n0, fn0, pos[1][0], pos[1][1])
+                        t2 = interp(n0, fn0, pos[2][0], pos[2][1])
+                        tris.append((t0, t1, t2))
+                    else:                      # lp == 2 → چهارضلعی محدب = ۲ مثلث
+                        q00 = interp(pos[0][0], pos[0][1], neg[0][0], neg[0][1])
+                        q01 = interp(pos[0][0], pos[0][1], neg[1][0], neg[1][1])
+                        q11 = interp(pos[1][0], pos[1][1], neg[1][0], neg[1][1])
+                        q10 = interp(pos[1][0], pos[1][1], neg[0][0], neg[0][1])
+                        tris.append((q00, q01, q11))
+                        tris.append((q00, q11, q10))
+    return tris
+
+
+def build_3d_svg(
+    code: str,
+    width: int = 820,
+    height: int = 620,
+    mode: str = "surface",
+    azim: float = -60.0,
+    elev: float = 28.0,
+    colorbar: bool = True,
+    wire_color: Optional[str] = None,
+    force_implicit: bool = False,
+) -> SVG:
+    surf = parse_3d(code, force_implicit=force_implicit)
+    svg = SVG(width, height)
+    project = _project_factory(azim, elev)
+
+    Z: List[List[float]] = []
+    P: List[List[Tuple[float, float, float]]] = []
+    implicit_tris: List[Tuple[Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float]]] = []
+    x0, x1 = surf.xdom
+    y0, y1 = surf.ydom
+
+    if surf.kind == "implicit":
+        implicit_tris = _extract_implicit_tris(surf.fz, surf.xdom, surf.ydom, surf.zdom,
+                                               min(surf.samples, 22))
+        if not implicit_tris:
+            raise RenderError("سطح ضمنی F(x,y,z)=0 هیچ تقاطعی در بازه مشخص‌شده ندارد")
+        xlo, xhi = surf.xdom
+        ylo, yhi = surf.ydom
+        zlo, zhi = surf.zdom
+    elif surf.kind == "line":
+        xs_l = [p[0] for p in surf.points]
+        ys_l = [p[1] for p in surf.points]
+        zs_l = [p[2] for p in surf.points]
+        xlo, xhi = min(xs_l), max(xs_l)
+        ylo, yhi = min(ys_l), max(ys_l)
+        zlo, zhi, _ = robust_range(zs_l, 0.05, clip_outliers=False)
+    else:
+        nx = ny = surf.samples
+        xs = [x0 + (x1 - x0) * i / (nx - 1) for i in range(nx)]
+        ys = [y0 + (y1 - y0) * j / (ny - 1) for j in range(ny)]
+        if surf.kind == "z":
+            for yv in ys:
+                row_z: List[float] = []
+                row_p: List[Tuple[float, float, float]] = []
+                for xv in xs:
+                    zv = surf.fz.evaluate({"x": xv, "y": yv}, nan_on_error=True)
+                    row_z.append(zv)
+                    row_p.append((xv, yv, zv if math.isfinite(zv) else 0.0))
+                Z.append(row_z)
+                P.append(row_p)
+        else:
+            for vv in ys:
+                row_z = []
+                row_p = []
+                for uu in xs:
+                    env = {"u": uu, "v": vv, "x": uu, "y": vv}
+                    xv = surf.fx.evaluate(env, nan_on_error=True)
+                    yv2 = surf.fy.evaluate(env, nan_on_error=True)
+                    zv = surf.fz.evaluate(env, nan_on_error=True)
+                    row_z.append(zv)
+                    row_p.append((xv, yv2, zv))
+                Z.append(row_z)
+                P.append(row_p)
+        allz = [v for row in Z for v in row if math.isfinite(v)]
+        if not allz:
+            raise RenderError("سطح سه‌بعدی هیچ نقطه معتبری تولید نکرد")
+        zlo, zhi, _ = robust_range(allz, 0.02, clip_outliers=True)
+        allx = [p[0] for row in P for p in row if math.isfinite(p[0])]
+        ally = [p[1] for row in P for p in row if math.isfinite(p[1])]
+        xlo, xhi = (min(allx), max(allx)) if allx else (x0, x1)
+        ylo, yhi = (min(ally), max(ally)) if ally else (y0, y1)
+
+    if xhi - xlo < 1e-9:
+        xlo, xhi = xlo - 1.0, xhi + 1.0
+    if yhi - ylo < 1e-9:
+        ylo, yhi = ylo - 1.0, yhi + 1.0
+    if zhi - zlo < 1e-9:
+        zlo, zhi = zlo - 1.0, zhi + 1.0
+    xspan, yspan, zspan = xhi - xlo, yhi - ylo, zhi - zlo
+
+    # نسبت ابعاد واقعی در حالت equal_aspect
+    max_span = max(xspan, yspan, zspan)
+    sx_n = max_span if surf.equal_aspect else xspan
+    sy_n = max_span if surf.equal_aspect else yspan
+    sz_n = max_span if surf.equal_aspect else zspan
+
+    def nrm(x: float, y: float, z: float) -> Tuple[float, float, float]:
+        return (
+            (x - (xlo + xhi) / 2.0) / sx_n,
+            (y - (ylo + yhi) / 2.0) / sy_n,
+            (z - (zlo + zhi) / 2.0) / sz_n,
+        )
+
+    corners = [(a, b, c) for a in (xlo, xhi) for b in (ylo, yhi) for c in (zlo, zhi)]
+    proj_all = [project(*nrm(*c)) for c in corners]
+    sxv = [p[0] for p in proj_all]
+    syv = [p[1] for p in proj_all]
+    bbw, bbh = max(sxv) - min(sxv), max(syv) - min(syv)
+    cb_w = 90 if colorbar and surf.kind != "line" else 0
+    avail_w, avail_h = max(width - 110 - cb_w, 60.0), max(height - 110, 60.0)
+    scale = min(avail_w / bbw, avail_h / bbh) if bbw > 0 and bbh > 0 else 1.0
+    cx = (width - cb_w) / 2.0 + 12.0
+    cy = height / 2.0 - 4.0
+
+    def to2d(x: float, y: float, z: float) -> Tuple[float, float, float]:
+        px, py, dep = project(*nrm(x, y, z))
+        return cx + px * scale, cy - py * scale, dep
+
+    # هر ۱۲ یال جعبه: ۹ یال پشت (کم‌رنگ) + ۳ یال جلو (پررنگ)
+    box_edges = [
+        ((xlo, ylo, zlo), (xhi, ylo, zlo)), ((xlo, yhi, zlo), (xhi, yhi, zlo)),
+        ((xlo, ylo, zhi), (xhi, ylo, zhi)), ((xlo, yhi, zhi), (xhi, yhi, zhi)),
+        ((xlo, ylo, zlo), (xlo, yhi, zlo)), ((xhi, ylo, zlo), (xhi, yhi, zlo)),
+        ((xlo, ylo, zhi), (xlo, yhi, zhi)), ((xhi, ylo, zhi), (xhi, yhi, zhi)),
+        ((xlo, ylo, zlo), (xlo, ylo, zhi)), ((xhi, ylo, zlo), (xhi, ylo, zhi)),
+        ((xlo, yhi, zlo), (xlo, yhi, zhi)), ((xhi, yhi, zlo), (xhi, yhi, zhi)),
+    ]
+    edge_depth = [(to2d(*a)[2] + to2d(*b)[2]) / 2.0 for a, b in box_edges]
+    sorted_edges = sorted(range(12), key=lambda k: -edge_depth[k])
+    back_ids = sorted_edges[:9]
+    front_ids = sorted_edges[9:]
+
+    def draw_edge(k: int, top: bool = False):
+        a, b = box_edges[k]
+        p1, p2 = to2d(*a), to2d(*b)
+        svg.line(p1[0], p1[1], p2[0], p2[1],
+                 stroke="#cbd5e1" if not top else "#475569",
+                 sw=1.0 if not top else 1.2,
+                 dash="3,3" if not top else None)
+
+    for k in back_ids:
+        draw_edge(k, top=False)
+
+    light = (-0.45, -0.55, 0.70)
+    ln = math.sqrt(sum(c * c for c in light))
+    light = (light[0] / ln, light[1] / ln, light[2] / ln)
+
+    if surf.kind == "line":
+        cmds, pen = [], False
+        for xv, yv, zv in surf.points:
+            if not (math.isfinite(xv) and math.isfinite(yv) and math.isfinite(zv)):
+                pen = False
+                continue
+            p = to2d(xv, yv, zv)
+            cmds.append(f"{'M' if not pen else 'L'} {p[0]:.2f} {p[1]:.2f}")
+            pen = True
+        if cmds:
+            svg.path(" ".join(cmds), stroke="#0072b2", sw=2.4)
+    elif surf.kind == "implicit":
+        faces: List[Tuple[float, List[Tuple[float, float]], str]] = []
+        for t0, t1, t2 in implicit_tris:
+            p0, p1, p2 = to2d(*t0), to2d(*t1), to2d(*t2)
+            depth = (p0[2] + p1[2] + p2[2]) / 3.0
+            a, b, d = nrm(*t0), nrm(*t1), nrm(*t2)
+            u = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
+            v = (d[0] - a[0], d[1] - a[1], d[2] - a[2])
+            nv = (u[1] * v[2] - u[2] * v[1],
+                  u[2] * v[0] - u[0] * v[2],
+                  u[0] * v[1] - u[1] * v[0])
+            nl = math.sqrt(sum(c * c for c in nv)) or 1.0
+            lam = abs((nv[0] * light[0] + nv[1] * light[1] + nv[2] * light[2]) / nl)
+            shade = 0.42 + 0.58 * lam
+            z_avg = (t0[2] + t1[2] + t2[2]) / 3.0
+            r, g, bl = colormap((z_avg - zlo) / zspan, surf.colormap_name)
+            faces.append((depth, [(p0[0], p0[1]), (p1[0], p1[1]), (p2[0], p2[1])],
+                          rgb_hex(r * shade, g * shade, bl * shade)))
+        faces.sort(key=lambda f: -f[0])
+        for _, poly_pts, col in faces:
+            svg.poly(poly_pts, fill=col, stroke=col, sw=0.45, op=surf.alpha)
+    else:
+        quads: List[Tuple[float, List[Tuple[float, float]], str]] = []
+        ny_, nx_ = len(P), len(P[0])
+        for j in range(ny_ - 1):
+            for i in range(nx_ - 1):
+                c00, c10, c11, c01 = P[j][i], P[j][i + 1], P[j + 1][i + 1], P[j + 1][i]
+                z00, z10, z11, z01 = Z[j][i], Z[j][i + 1], Z[j + 1][i + 1], Z[j + 1][i]
+                if not all(math.isfinite(v) for v in (z00, z10, z11, z01)):
+                    continue
+                if any(not math.isfinite(c[m_i]) for c in (c00, c10, c11, c01) for m_i in range(3)):
+                    continue
+                zc = (clamp(z00, zlo, zhi), clamp(z10, zlo, zhi),
+                      clamp(z11, zlo, zhi), clamp(z01, zlo, zhi))
+                p0 = to2d(c00[0], c00[1], zc[0])
+                p1 = to2d(c10[0], c10[1], zc[1])
+                p2 = to2d(c11[0], c11[1], zc[2])
+                p3 = to2d(c01[0], c01[1], zc[3])
+                depth = (p0[2] + p1[2] + p2[2] + p3[2]) / 4.0
+                a, b, d = nrm(c00[0], c00[1], zc[0]), nrm(c10[0], c10[1], zc[1]), nrm(c01[0], c01[1], zc[3])
+                u = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
+                v = (d[0] - a[0], d[1] - a[1], d[2] - a[2])
+                nv = (u[1] * v[2] - u[2] * v[1],
+                      u[2] * v[0] - u[0] * v[2],
+                      u[0] * v[1] - u[1] * v[0])
+                nl = math.sqrt(sum(c * c for c in nv)) or 1.0
+                lam = abs((nv[0] * light[0] + nv[1] * light[1] + nv[2] * light[2]) / nl)
+                shade = 0.42 + 0.58 * lam
+                t_val = ((z00 + z10 + z11 + z01) / 4.0 - zlo) / zspan
+                r, g, bl = colormap(t_val, surf.colormap_name)
+                quads.append(
+                    (depth, [(p0[0], p0[1]), (p1[0], p1[1]), (p2[0], p2[1]), (p3[0], p3[1])],
+                     rgb_hex(r * shade, g * shade, bl * shade))
+                )
+        quads.sort(key=lambda q: -q[0])          # الگوریتم نقاش: دورترین‌ها اول
+        if mode in ("surface", "both"):
+            for _, poly_pts, col in quads:
+                svg.poly(poly_pts, fill=col, stroke=col, sw=0.5, op=surf.alpha)
+        if mode in ("wire", "both"):
+            wc = wire_color or "#0072b2"
+            for j in range(ny_):
+                cmds, pen = [], False
+                for i in range(nx_):
+                    z = Z[j][i]
+                    if not math.isfinite(z):
+                        pen = False
+                        continue
+                    p = to2d(P[j][i][0], P[j][i][1], clamp(z, zlo, zhi))
+                    cmds.append(f"{'M' if not pen else 'L'} {p[0]:.2f} {p[1]:.2f}")
+                    pen = True
+                if cmds:
+                    svg.path(" ".join(cmds), stroke=wc, sw=0.95, op=0.8)
+            for i in range(nx_):
+                cmds, pen = [], False
+                for j in range(ny_):
+                    z = Z[j][i]
+                    if not math.isfinite(z):
+                        pen = False
+                        continue
+                    p = to2d(P[j][i][0], P[j][i][1], clamp(z, zlo, zhi))
+                    cmds.append(f"{'M' if not pen else 'L'} {p[0]:.2f} {p[1]:.2f}")
+                    pen = True
+                if cmds:
+                    svg.path(" ".join(cmds), stroke="#56b4e9", sw=0.95, op=0.8)
+
+    for k in front_ids:
+        draw_edge(k, top=True)
+
+    # گوشه کف نزدیک (z=zlo برای elev>=0) و یال چپ برای محور Z
+    base_z = zlo if elev >= 0 else zhi
+    base_corners = [c for c in corners if c[2] == base_z]
+    near_base = min(base_corners, key=lambda c: to2d(*c)[2])
+    yc_edge, zc_edge = near_base[1], base_z
+    xc_edge = near_base[0]
+    left_vert = min(base_corners, key=lambda c: to2d(*c)[0])
+
+    xt, xstep = nice_ticks(xlo, xhi, 5)
+    yt, ystep = nice_ticks(ylo, yhi, 5)
+    zt, zstep = nice_ticks(zlo, zhi, 5)
+
+    for v in xt:
+        p = to2d(v, yc_edge, zc_edge)
+        svg.line(p[0], p[1], p[0] - 4, p[1] + 4, stroke="#334155", sw=1.0)
+        svg.text(p[0] - 2, p[1] + 16, fmt_num(v, xstep), size=9.8,
+                 anchor="middle", fill="#475569", halo=2.5)
+    for v in yt:
+        p = to2d(xc_edge, v, zc_edge)
+        svg.line(p[0], p[1], p[0] + 4, p[1] + 4, stroke="#334155", sw=1.0)
+        svg.text(p[0] + 6, p[1] + 16, fmt_num(v, ystep), size=9.8,
+                 anchor="start", fill="#475569", halo=2.5)
+    for v in zt:
+        p = to2d(left_vert[0], left_vert[1], v)
+        svg.line(p[0] - 5, p[1], p[0], p[1], stroke="#334155", sw=1.0)
+        svg.text(p[0] - 8, p[1] + 3.5, fmt_num(v, zstep), size=9.8,
+                 anchor="end", fill="#475569", halo=2.5)
+
+    pm = to2d((xlo + xhi) / 2.0, yc_edge, zc_edge)
+    svg.text(pm[0], pm[1] + 34, "x", size=12.5, anchor="middle",
+             weight="bold", fill="#0f172a", halo=3.0)
+    pm = to2d(xc_edge, (ylo + yhi) / 2.0, zc_edge)
+    svg.text(pm[0] + 18, pm[1] + 34, "y", size=12.5, anchor="middle",
+             weight="bold", fill="#0f172a", halo=3.0)
+    pm = to2d(left_vert[0], left_vert[1], (zlo + zhi) / 2.0)
+    svg.text(pm[0] - 32, pm[1], "z", size=12.5, anchor="middle",
+             weight="bold", fill="#0f172a", halo=3.0)
+
+    if colorbar and surf.kind != "line":
+        cbx, cby, cbw, cbh = width - 64, 70, 18, max(height - 170, 40)
+        nstrip = 48
+        for i in range(nstrip):
+            t = 1.0 - i / (nstrip - 1)
+            r, g, b = colormap(t, surf.colormap_name)
+            svg.rect(cbx, cby + cbh * i / nstrip, cbw, cbh / nstrip + 0.6,
+                     fill=rgb_hex(r, g, b))
+        svg.rect(cbx, cby, cbw, cbh, stroke="#334155", sw=1.0)
+        for v in zt:
+            t = (v - zlo) / zspan
+            yy = cby + cbh * (1.0 - clamp(t, 0.0, 1.0))
+            svg.line(cbx + cbw, yy, cbx + cbw + 4, yy, stroke="#334155", sw=1.0)
+            svg.text(cbx + cbw + 7, yy + 3.5, fmt_num(v, zstep), size=9.5,
+                     anchor="start", fill="#475569")
+
+    if surf.title:
+        svg.text((width - cb_w) / 2.0, 26, surf.title, size=14.5, anchor="middle",
+                 weight="bold", fill="#0f172a", math_fmt=True)
+    return svg
+
+
+def render_surface3d(
+    code: str,
+    width: int = 820,
+    height: int = 620,
+    dpi: int = 150,
+    mode: str = "surface",
+    azim: float = -60.0,
+    elev: float = 28.0,
+    colorbar: bool = True,
+    force_implicit: bool = False,
+) -> bytes:
+    svg = build_3d_svg(code, width, height, mode=mode, azim=azim, elev=elev,
+                       colorbar=colorbar, force_implicit=force_implicit)
+    return svg_to_png(svg.finish(), dpi)
+
+
+# ----------------------------------------------------------------------------
+# بخش ۵: فلوچارت Mermaid/DOT و ماشین حالت Mealy/Moore (FSM)
+# ----------------------------------------------------------------------------
+@dataclass
+class FNode:
+    nid: str
+    label: str
+    shape: str = "rect"     # rect | round | diamond | circle | doublecircle | sub
+    initial: bool = False
+
+
+@dataclass
+class FEdge:
+    u: str
+    v: str
+    label: str = ""
+    dashed: bool = False
+
+
+_MERMAID_NODE_RE = re.compile(
+    r"(?P<id>[\w\u0600-\u06FF]+)\s*"
+    r"(?:\(\(\((?P<dcircle>.*?)\)\)\)"
+    r"|\(\[(?P<stadium>[^\]]*?)\]\)"
+    r"|\(\((?P<circle>.*?)\)\)"
+    r"|\[\[(?P<sub>.*?)\]\]"
+    r"|\{(?P<diamond>.*?)\}"
+    r"|\[(?P<rect>.*?)\]"
+    r"|\((?P<round>.*?)\))"
+)
+
+_SHAPE_GROUPS = (
+    ("dcircle", "doublecircle"),
+    ("stadium", "round"),
+    ("circle", "circle"),
+    ("sub", "sub"),
+    ("diamond", "diamond"),
+    ("rect", "rect"),
+    ("round", "round"),
+)
+
+
+def _node_shape_label(m) -> Tuple[Optional[str], Optional[str]]:
+    gd = m.groupdict()
+    for gname, shape in _SHAPE_GROUPS:
+        if gd.get(gname) is not None:
+            return gd[gname].strip().strip('"'), shape
+    return None, None
+
+
+_MERMAID_EDGE_RE = re.compile(r"(-\.->|--+>|==+>|---+|-{2,})")
+_DOT_EDGE_RE = re.compile(r"([\w\u0600-\u06FF]+)\s*->\s*([\w\u0600-\u06FF]+)\s*(\[[^\]]*\])?")
+
+
+def parse_flowchart(code: str, is_fsm: bool = False) -> Tuple[List[FNode], List[FEdge], str]:
+    nodes: Dict[str, FNode] = {}
+    edges: List[FEdge] = []
+    direction = "LR"
+    s = code.strip()
+
+    def ensure(nid: str) -> FNode:
+        if nid not in nodes:
+            nodes[nid] = FNode(nid, nid, shape="circle" if is_fsm else "rect")
+        return nodes[nid]
+
+    # هدر Mermaid پیش از DOT بررسی می‌شود (رفع BUG-06)
+    m_mmd = re.match(r"^\s*(?:flowchart|graph|stateDiagram(?:-v2)?)\s*(TD|TB|LR|RL|BT)?\b", s, re.I)
+    is_mermaid_hdr = bool(m_mmd and (m_mmd.group(1)
+                                     or "flowchart" in m_mmd.group(0).lower()
+                                     or "state" in m_mmd.group(0).lower()))
+    if m_mmd and m_mmd.group(1):
+        direction = "TD" if m_mmd.group(1).upper() in ("TD", "TB") else "LR"
+
+    mm_rd = re.search(r"rankdir\s*=\s*(TD|TB|LR|BT|RL)", s, re.I)
+    if mm_rd:
+        direction = "TD" if mm_rd.group(1).upper() in ("TD", "TB") else "LR"
+
+    is_dot = (not is_mermaid_hdr) and bool(
+        re.search(r"^\s*(?:strict\s+)?(?:di)?graph\b[^{;\n]*\{", s, re.I | re.M))
+    cleaned = re.sub(r"//[^\n]*", "", s)
+    cleaned = re.sub(r"/\*.*?\*/", "", cleaned, flags=re.S)
+
+    if is_dot:
+        for m in re.finditer(r"([\w\u0600-\u06FF]+)\s*\[([^\]]*)\]", cleaned):
+            nid, attrs = m.group(1), m.group(2)
+            if nid.lower() in ("graph", "digraph", "node", "edge", "subgraph"):
+                continue
+            nd = ensure(nid)
+            ml = (re.search(r'label\s*=\s*"([^"]*)"', attrs)
+                  or re.search(r"label\s*=\s*([^\s,\]]+)", attrs))
+            if ml:
+                nd.label = ml.group(1)
+            ms = re.search(r"shape\s*=\s*(\w+)", attrs)
+            if ms:
+                sh = ms.group(1).lower()
+                nd.shape = {
+                    "box": "rect", "rect": "rect", "ellipse": "round",
+                    "diamond": "diamond", "circle": "circle",
+                    "doublecircle": "doublecircle", "oval": "round", "point": "circle",
+                }.get(sh, "rect")
+        for m in _DOT_EDGE_RE.finditer(cleaned):
+            u, v = m.group(1), m.group(2)
+            ensure(u)
+            ensure(v)
+            lab = ""
+            if m.group(3):
+                ml = (re.search(r'label\s*=\s*"([^"]*)"', m.group(3))
+                      or re.search(r"label\s*=\s*([^\s,\]]+)", m.group(3)))
+                if ml:
+                    lab = ml.group(1)
+            edges.append(FEdge(u, v, lab))
+        return list(nodes.values()), edges, direction
+
+    # --- Mermaid / FSM DSL ---
+    for line in cleaned.splitlines():
+        line = line.strip().rstrip(";")
+        if not line or line.startswith("%%"):
+            continue
+        if re.match(r"^(?:flowchart|graph|stateDiagram(?:-v2)?|subgraph|end|style|classDef|linkStyle)\b",
+                    line, re.I):
+            m2 = re.match(r"^(?:flowchart|graph)\s+(TD|TB|LR|RL|BT)", line, re.I)
+            if m2:
+                direction = "TD" if m2.group(1).upper() in ("TD", "TB") else "LR"
+            continue
+
+        m_init = re.match(r"^(?:\[\*\]\s*-->|init(?:ial)?\s+)\s*([\w\u0600-\u06FF]+)", line, re.I)
+        if m_init:
+            ensure(m_init.group(1)).initial = True
+            continue
+        m_acc = re.match(r"^accept(?:ing)?\s+(.+)$", line, re.I)
+        if m_acc:
+            for nm in re.split(r"[,\s]+", m_acc.group(1).strip()):
+                if nm:
+                    ensure(nm).shape = "doublecircle"
+            continue
+
+        # stateDiagram: S0 --> S1 : label
+        m_sl = re.match(r"^([\w\u0600-\u06FF]+)\s*-->\s*([\w\u0600-\u06FF]+)\s*:\s*(.+)$", line)
+        if m_sl:
+            ensure(m_sl.group(1))
+            ensure(m_sl.group(2))
+            edges.append(FEdge(m_sl.group(1), m_sl.group(2), m_sl.group(3).strip()))
+            continue
+
+        for m in _MERMAID_NODE_RE.finditer(line):
+            nd = ensure(m.group("id"))
+            lab, shape = _node_shape_label(m)
+            if lab is not None:
+                nd.label, nd.shape = lab, shape
+
+        parts = _MERMAID_EDGE_RE.split(line)
+        if len(parts) >= 3:
+            i = 0
+            label_pending = ""
+            dashed_pending = False
+            cur_node = None
+            while i < len(parts):
+                chunk = parts[i].strip()
+                if i % 2 == 0:
+                    mnode = (_MERMAID_NODE_RE.match(chunk)
+                             or re.match(r"([\w\u0600-\u06FF]+)", chunk))
+                    if mnode:
+                        nd = ensure(mnode.group("id") if mnode.lastgroup else mnode.group(1))
+                        lab, shape = _node_shape_label(mnode) if mnode.lastgroup else (None, None)
+                        if lab is not None:
+                            nd.label, nd.shape = lab, shape
+                        if cur_node is not None:
+                            edges.append(FEdge(cur_node, nd.nid, label_pending, dashed=dashed_pending))
+                            label_pending = ""
+                            dashed_pending = False
+                        cur_node = nd.nid
+                else:
+                    sep = chunk
+                    if "." in sep:
+                        dashed_pending = True
+                    nxt = parts[i + 1].strip() if i + 1 < len(parts) else ""
+                    if sep in ("--", "---") and nxt and not _MERMAID_EDGE_RE.match(nxt) and i + 2 < len(parts):
+                        label_pending = nxt.strip().strip("|").strip()
+                        i += 2
+                        continue
+                    if nxt.startswith("|"):
+                        mm = re.match(r"\|([^|]*)\|", nxt)
+                        if mm:
+                            label_pending = mm.group(1).strip()
+                            parts[i + 1] = nxt[mm.end():].strip()
+                i += 1
+        elif is_fsm and "->" in line and "-->" not in line:
+            # سینتکس ساده FSM: S0 -> S1 : 0/1
+            m_f = re.match(r"^([\w\u0600-\u06FF]+)\s*->\s*([\w\u0600-\u06FF]+)\s*(?::\s*(.+))?$", line)
+            if m_f:
+                ensure(m_f.group(1))
+                ensure(m_f.group(2))
+                edges.append(FEdge(m_f.group(1), m_f.group(2), (m_f.group(3) or "").strip()))
+
+    if not nodes:
+        raise RenderError("هیچ گره یا حالتی در فلوچارت/FSM یافت نشد")
+    return list(nodes.values()), edges, direction
+
+
+def _layered_layout(nodes: List[FNode], edges: List[FEdge]):
+    ids = [n.nid for n in nodes]
+    adj: Dict[str, List[str]] = {n: [] for n in ids}
+    radj: Dict[str, List[str]] = {n: [] for n in ids}
+    for e in edges:
+        if e.u in adj and e.v in adj and e.u != e.v:
+            adj[e.u].append(e.v)
+            radj[e.v].append(e.u)
+
+    color: Dict[str, int] = {n: 0 for n in ids}
+    back: set = set()
+
+    def dfs(u: str) -> None:
+        color[u] = 1
+        for v in adj[u]:
+            if color[v] == 1:
+                back.add((u, v))
+            elif color[v] == 0:
+                dfs(v)
+        color[u] = 2
+
+    for n in ids:
+        if color[n] == 0:
+            dfs(n)
+
+    dag = [(e.u, e.v) for e in edges if (e.u, e.v) not in back and e.u != e.v]
+    indeg = {n: 0 for n in ids}
+    fwd: Dict[str, List[str]] = {n: [] for n in ids}
+    for u, v in dag:
+        fwd[u].append(v)
+        indeg[v] += 1
+
+    layer: Dict[str, int] = {n: 0 for n in ids}
+    q = collections.deque(n for n in ids if indeg[n] == 0)
+    seen = 0
+    while q:
+        u = q.popleft()
+        seen += 1
+        for v in fwd[u]:
+            layer[v] = max(layer[v], layer[u] + 1)
+            indeg[v] -= 1
+            if indeg[v] == 0:
+                q.append(v)
+    if seen < len(ids):
+        for n in ids:
+            if indeg[n] > 0:
+                layer[n] = (max(layer.values()) + 1) if layer else 0
+
+    layers: Dict[int, List[str]] = {}
+    for n in ids:
+        layers.setdefault(layer[n], []).append(n)
+    order = {k: list(v) for k, v in layers.items()}
+    pos: Dict[str, int] = {n: i for k in sorted(order) for i, n in enumerate(order[k])}
+
+    for _ in range(4):
+        for k in sorted(order):
+            if k == 0:
+                continue
+            med = {}
+            for n in order[k]:
+                preds = [pos[p] for p in radj[n] if p in pos and layer.get(p, 0) == k - 1]
+                med[n] = sum(preds) / len(preds) if preds else pos[n]
+            order[k].sort(key=lambda n: med[n])
+            for i, n in enumerate(order[k]):
+                pos[n] = i
+    return order, layer, back
+
+
+def _node_size(nd: FNode, fs: float = 12.5) -> Tuple[float, float]:
+    tw = max(30.0, _visible_text_len(nd.label or nd.nid) * fs * 0.64)
+    if nd.shape == "diamond":
+        return tw + 70.0, 64.0
+    if nd.shape in ("circle", "doublecircle"):
+        d = max(58.0, tw + 26.0)
+        return d, d
+    return tw + 36.0, 46.0
+
+
+def build_flowchart_svg(code: str, is_fsm: bool = False) -> SVG:
+    nodes, edges, direction = parse_flowchart(code, is_fsm=is_fsm)
+    order, layer, back = _layered_layout(nodes, edges)
+    nmap = {n.nid: n for n in nodes}
+    sizes = {n.nid: _node_size(n) for n in nodes}
+    n_layers = max(order) + 1 if order else 1
+    col_gap, row_gap = 104.0, 56.0
+    max_rows = max(len(v) for v in order.values()) if order else 1
+    layer_w = [max(sizes[n][0] for n in order.get(k, [nodes[0].nid])) for k in range(n_layers)]
+    row_h = [max((sizes[n][1] for n in order.get(k, [])), default=46.0) for k in range(n_layers)]
+    max_h = max(sizes[n][1] for n in sizes)
+    max_w = max(sizes[n][0] for n in sizes)
+    margin = 76.0
+
+    pos2d: Dict[str, Tuple[float, float]] = {}
+    if direction == "LR":
+        xs_off = [margin + sum(layer_w[:k]) + col_gap * k for k in range(n_layers)]
+        W = int(xs_off[-1] + layer_w[-1] + margin)
+        H = int(margin * 2 + max_rows * (max_h + row_gap) + 30)
+        for k in range(n_layers):
+            col = order.get(k, [])
+            if not col:
+                continue
+            total = sum(sizes[n][1] for n in col) + row_gap * (len(col) - 1)
+            y = H / 2.0 - total / 2.0
+            for n in col:
+                h = sizes[n][1]
+                pos2d[n] = (xs_off[k] + layer_w[k] / 2.0, y + h / 2.0)
+                y += h + row_gap
+    else:
+        ys_off = [margin + sum(row_h[:k]) + col_gap * k for k in range(n_layers)]
+        H = int(ys_off[-1] + row_h[-1] + margin)
+        W = int(margin * 2 + max_rows * (max_w + row_gap * 1.4))
+        for k in range(n_layers):
+            col = order.get(k, [])
+            if not col:
+                continue
+            total = sum(sizes[n][0] for n in col) + row_gap * 1.4 * (len(col) - 1)
+            x = W / 2.0 - total / 2.0
+            for n in col:
+                w = sizes[n][0]
+                pos2d[n] = (x + w / 2.0, ys_off[k] + row_h[k] / 2.0)
+                x += w + row_gap * 1.4
+
+    svg = SVG(max(W, 340), max(H, 230))
+
+    def boundary(nd: FNode, cx: float, cy: float, dx: float, dy: float) -> Tuple[float, float]:
+        w, h = sizes[nd.nid]
+        L = math.hypot(dx, dy) or 1.0
+        dx, dy = dx / L, dy / L
+        if nd.shape in ("circle", "doublecircle"):
+            r = w / 2.0
+            return cx + dx * r, cy + dy * r
+        if nd.shape == "diamond":
+            a, b = w / 2.0, h / 2.0
+            t = 1.0 / max(abs(dx) / a + abs(dy) / b, 1e-9)
+            return cx + dx * t, cy + dy * t
+        hx, hy = w / 2.0, h / 2.0
+        t = min(hx / abs(dx) if dx else 1e9, hy / abs(dy) if dy else 1e9)
+        return cx + dx * t, cy + dy * t
+
+    # ادغام یال‌های هم‌جهت (مثل 0/0 و 0/1 در FSM)
+    grouped_edges: Dict[Tuple[str, str], List[FEdge]] = collections.OrderedDict()
+    for e in edges:
+        grouped_edges.setdefault((e.u, e.v), []).append(e)
+    edge_pairs = set(grouped_edges.keys())
+
+    for (u, v), elist in grouped_edges.items():
+        if u not in pos2d or v not in pos2d:
+            continue
+        x1, y1 = pos2d[u]
+        x2, y2 = pos2d[v]
+        merged_lbl = ", ".join(e.label for e in elist if e.label)
+        is_dashed = any(e.dashed for e in elist)
+
+        if u == v:                                   # حلقه خودی چسبیده به مرز بالا
+            _, h_u = sizes[u]
+            top_y = y1 - h_u / 2.0
+            svg.path(
+                f"M {x1 - 12:.1f} {top_y:.1f} C {x1 - 36:.1f} {top_y - 44:.1f} "
+                f"{x1 + 36:.1f} {top_y - 44:.1f} {x1 + 12:.1f} {top_y:.1f}",
+                stroke="#475569", sw=1.8, dash="5,4" if is_dashed else None,
+            )
+            svg.arrow_head(x1 + 12.0, top_y, math.radians(68), "#475569", 9.0)
+            if merged_lbl:
+                svg.text_bg(x1, top_y - 42.0, merged_lbl, size=10.5)
+            continue
+
+        dx, dy = x2 - x1, y2 - y1
+        L = math.hypot(dx, dy) or 1.0
+        nx, ny = -dy / L, dx / L
+        has_opposite = (v, u) in edge_pairs
+        is_back = (u, v) in back
+        same_layer = layer.get(u) == layer.get(v)
+
+        if has_opposite or same_layer or is_back:
+            curve_off = 34.0 if has_opposite else -46.0
+            cxp = (x1 + x2) / 2.0 + nx * curve_off
+            cyp = (y1 + y2) / 2.0 + ny * curve_off
+            sx1, sy1 = boundary(nmap[u], x1, y1, cxp - x1, cyp - y1)
+            sx2, sy2 = boundary(nmap[v], x2, y2, cxp - x2, cyp - y2)
+            svg.path(
+                f"M {sx1:.1f} {sy1:.1f} Q {cxp:.1f} {cyp:.1f} {sx2:.1f} {sy2:.1f}",
+                stroke="#475569" if not is_back else "#64748b",
+                sw=1.8,
+                dash="5,4" if (is_dashed or (is_back and not is_fsm)) else None,
+            )
+            ang = math.atan2(sy2 - cyp, sx2 - cxp)
+            svg.arrow_head(sx2, sy2, ang, "#475569", 9.5)
+            if merged_lbl:
+                bx = 0.25 * sx1 + 0.5 * cxp + 0.25 * sx2
+                by = 0.25 * sy1 + 0.5 * cyp + 0.25 * sy2
+                svg.text_bg(bx, by + 3.0, merged_lbl, size=10.5)
+            continue
+
+        sx1, sy1 = boundary(nmap[u], x1, y1, dx, dy)
+        sx2, sy2 = boundary(nmap[v], x2, y2, -dx, -dy)
+        if not is_fsm and direction == "LR" and abs(dy) > 1:
+            midx = (sx1 + sx2) / 2.0
+            svg.path(
+                f"M {sx1:.1f} {sy1:.1f} L {midx:.1f} {sy1:.1f} "
+                f"L {midx:.1f} {sy2:.1f} L {sx2:.1f} {sy2:.1f}",
+                stroke="#475569", sw=1.8, dash="5,4" if is_dashed else None,
+            )
+            ang = 0.0 if sx2 > midx else math.pi
+            lx, ly = (sx1 + midx) / 2.0, sy1 - 8.0
+        elif not is_fsm and direction != "LR" and abs(dx) > 1:
+            midy = (sy1 + sy2) / 2.0
+            svg.path(
+                f"M {sx1:.1f} {sy1:.1f} L {sx1:.1f} {midy:.1f} "
+                f"L {sx2:.1f} {midy:.1f} L {sx2:.1f} {sy2:.1f}",
+                stroke="#475569", sw=1.8, dash="5,4" if is_dashed else None,
+            )
+            ang = math.pi / 2.0 if sy2 > midy else -math.pi / 2.0
+            lx, ly = sx1 - 12.0, (sy1 + midy) / 2.0
+        else:
+            svg.line(sx1, sy1, sx2, sy2, stroke="#475569", sw=1.8,
+                     dash="5,4" if is_dashed else None)
+            ang = math.atan2(sy2 - sy1, sx2 - sx1)
+            lx, ly = (sx1 + sx2) / 2.0, (sy1 + sy2) / 2.0 - 8.0
+        svg.arrow_head(sx2, sy2, ang, "#475569", 9.5)
+        if merged_lbl:
+            svg.text_bg(lx, ly, merged_lbl, size=10.5)
+
+    # --- گره‌ها ---
+    for nd in nodes:
+        cx, cy = pos2d[nd.nid]
+        w, h = sizes[nd.nid]
+        fill, stroke = "#eff6ff", "#0072b2"
+        if nd.shape == "diamond":
+            fill, stroke = "#fef9c3", "#e69f00"
+        elif nd.shape in ("circle", "doublecircle"):
+            fill, stroke = "#f0fdf4", "#009e73"
+        elif nd.shape == "round":
+            fill, stroke = "#fdf4ff", "#cc79a7"
+
+        if nd.initial:
+            st_x = cx - w / 2.0 - 34.0
+            svg.line(st_x, cy, cx - w / 2.0 - 2.0, cy, stroke="#0f172a", sw=2.0)
+            svg.arrow_head(cx - w / 2.0 - 1.0, cy, 0.0, "#0f172a", 9.0)
+
+        if nd.shape in ("circle", "doublecircle"):
+            svg.circle(cx, cy, w / 2.0, fill=fill, stroke=stroke, sw=2.0)
+            if nd.shape == "doublecircle":
+                svg.circle(cx, cy, w / 2.0 - 4.5, fill="none", stroke=stroke, sw=1.6)
+        elif nd.shape == "diamond":
+            svg.poly([(cx, cy - h / 2.0), (cx + w / 2.0, cy),
+                      (cx, cy + h / 2.0), (cx - w / 2.0, cy)],
+                     fill=fill, stroke=stroke, sw=2.0)
+        else:
+            rx = 18.0 if nd.shape == "round" else 8.0
+            svg.rect(cx - w / 2.0, cy - h / 2.0, w, h, fill=fill, stroke=stroke, sw=2.0, rx=rx)
+        svg.text(cx, cy + 4.5, nd.label or nd.nid, size=12.0, anchor="middle",
+                 weight="bold", fill="#0f172a", math_fmt=True)
+    return svg
+
+
+def render_flowchart(code: str, dpi: int = 150, is_fsm: bool = False) -> bytes:
+    return svg_to_png(build_flowchart_svg(code, is_fsm=is_fsm).finish(), dpi)
+
+
+# ----------------------------------------------------------------------------
+# بخش ۶: اجرای امن و Thread-Safe اسکریپت Matplotlib (opt-in)
+# ----------------------------------------------------------------------------
+_MPL_ALLOWED_MODULES = frozenset({
+    "numpy", "math", "random", "itertools", "functools", "operator",
+    "collections", "matplotlib", "matplotlib.figure", "matplotlib.patches",
+    "matplotlib.colors", "matplotlib.cm", "matplotlib.pyplot",
+    "mpl_toolkits", "mpl_toolkits.mplot3d", "scipy",
+})
+
+_BANNED_NAMES = frozenset({
+    "eval", "exec", "compile", "open", "getattr", "setattr", "delattr",
+    "globals", "locals", "vars", "breakpoint", "input", "__import__",
+    "os", "sys", "subprocess", "shutil", "pathlib", "socket", "ctypes", "importlib",
+})
+
+_BANNED_ATTRS = _BANNED_NAMES | {
+    "savefig", "system", "popen", "spawn", "fork", "execv", "execl",
+    "remove", "unlink", "rmdir", "write", "writelines",
+    "to_csv", "to_excel", "to_file",
+}
+
+_MPL_SAFE_BUILTINS = {
+    n: getattr(_builtins, n)
+    for n in (
+        "abs", "all", "any", "bool", "chr", "complex", "dict", "divmod",
+        "enumerate", "filter", "float", "format", "frozenset", "int",
+        "isinstance", "iter", "len", "list", "map", "max", "min", "next",
+        "ord", "pow", "range", "repr", "reversed", "round", "set", "slice",
+        "sorted", "str", "sum", "tuple", "zip", "True", "False", "None",
+        "ValueError", "TypeError", "RuntimeError", "KeyError", "IndexError",
+        "ZeroDivisionError", "Exception",
+    )
+    if hasattr(_builtins, n)
+}
+
+_MPL_LOCK = threading.RLock()
+
+
+def _validate_python_ast(py_code: str) -> ast.Module:
+    """ممیزی ایستا روی AST برای جلوگیری از فرار سندباکس."""
+    try:
+        tree = ast.parse(py_code, mode="exec")
+    except SyntaxError as exc:
+        raise RenderError(f"خطای نحوی در اسکریپت Matplotlib: {exc}") from exc
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".")[0]
+                if alias.name not in _MPL_ALLOWED_MODULES and root not in _MPL_ALLOWED_MODULES:
+                    raise SecurityError(f"واردات ماژول غیرمجاز مسدود شد: {alias.name}")
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            root = mod.split(".")[0]
+            if mod not in _MPL_ALLOWED_MODULES and root not in _MPL_ALLOWED_MODULES:
+                raise SecurityError(f"واردات از ماژول غیرمجاز مسدود شد: {mod}")
+        elif isinstance(node, ast.Attribute):
+            if node.attr.startswith("_") or node.attr in _BANNED_ATTRS:
+                raise SecurityError(f"دسترسی به صفت محافظت‌شده مسدود شد: .{node.attr}")
+        elif isinstance(node, ast.Name):
+            if node.id.startswith("__") or node.id in _BANNED_NAMES:
+                raise SecurityError(f"استفاده از شناسه غیرمجاز مسدود شد: {node.id}")
+    return tree
+
+
+_MPL_CHILD = r"""
+import sys, os, warnings
+warnings.filterwarnings("ignore")
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from matplotlib.figure import Figure
+import numpy as np, math
+code = sys.stdin.read()
+dpi = int(sys.argv[2]) if len(sys.argv) > 2 else 150
+plt.show = lambda *a, **k: None
+ns = {"plt": plt, "np": np, "numpy": np, "math": math, "pyplot": plt, "Figure": Figure}
+exec(compile(code, "<user_plot>", "exec"), ns, ns)
+out = sys.argv[1]
+seen = set()
+n = 0
+def _save(fig):
+    global n
+    if id(fig) in seen:
+        return
+    seen.add(id(fig))
+    fig.savefig(os.path.join(out, f"fig{n:02d}.png"), dpi=dpi, bbox_inches="tight")
+    n += 1
+for v in ns.values():
+    if isinstance(v, Figure):
+        _save(v)
+for i in plt.get_fignums():
+    _save(plt.figure(i))
+sys.exit(0 if n else 3)
+"""
+
+
+def _combine_pngs(pngs: List[bytes], gap: int = 14) -> bytes:
+    if len(pngs) == 1 or pymupdf is None:
+        return pngs[0]
+    pixmaps = [pymupdf.Pixmap(p) for p in pngs]
+    cols = 2 if len(pixmaps) in (2, 4) else 1
+    rows = math.ceil(len(pixmaps) / cols)
+    ws = [pm.width for pm in pixmaps]
+    hs = [pm.height for pm in pixmaps]
+    colw = [max(ws[r * cols + c] for r in range(rows) if r * cols + c < len(ws)) for c in range(cols)]
+    rowh = [max(hs[r * cols + c] for c in range(cols) if r * cols + c < len(hs)) for r in range(rows)]
+    W = sum(colw) + gap * (cols + 1)
+    H = sum(rowh) + gap * (rows + 1)
+    doc = pymupdf.open()
+    try:
+        page = doc.new_page(width=W, height=H)
+        page.draw_rect(pymupdf.Rect(0, 0, W, H), color=None, fill=(1, 1, 1))
+        y = gap
+        for r in range(rows):
+            x = gap
+            for c in range(cols):
+                i = r * cols + c
+                if i >= len(pixmaps):
+                    break
+                page.insert_image(pymupdf.Rect(x, y, x + ws[i], y + hs[i]), pixmap=pixmaps[i])
+                x += colw[c] + gap
+            y += rowh[r] + gap
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(1, 1), alpha=False)
+        return pix.tobytes("png")
+    finally:
+        doc.close()
+
+
+def run_matplotlib(
+    py_code: str,
+    dpi: int = 150,
+    timeout: int = 45,
+    isolated: bool = False,
+    allow_unsafe_python: bool = False,
+) -> bytes:
+    """اجرای کنترل‌شده اسکریپت Matplotlib — به‌صورت پیش‌فرض غیرفعال است.
+
+    فعال‌سازی: allow_unsafe_python=True یا متغیر محیطی SARV_ALLOW_UNSAFE_PYTHON=1.
+    حالت isolated=True اجرا را به subprocess با timeout می‌برد (توصیه‌شده).
+    """
+    env_allow = os.environ.get("SARV_ALLOW_UNSAFE_PYTHON", "").strip().lower() in ("1", "true", "yes")
+    if not (allow_unsafe_python or env_allow):
+        raise SecurityError(
+            "اجرای مستقیم کد پایتون Matplotlib به دلایل امنیتی غیرفعال است. "
+            "از بلوک‌های امن plot2d / plot-polar / plot-multi / plot3d استفاده کنید "
+            "یا گزینه allow_unsafe_python=True را صراحتاً فعال نمایید."
+        )
+
+    tree = _validate_python_ast(py_code)
+
+    if isolated:
+        with tempfile.TemporaryDirectory() as td:
+            try:
+                proc = subprocess.run(
+                    [sys.executable, "-c", _MPL_CHILD, td, str(dpi)],
+                    input=py_code.encode("utf-8"),
+                    capture_output=True,
+                    timeout=timeout,
+                )
+            except subprocess.TimeoutExpired:
+                raise RenderError(f"اجرای Matplotlib بیش از {timeout} ثانیه طول کشید (متوقف شد)") from None
+            if proc.returncode != 0:
+                msg = proc.stderr.decode("utf-8", "replace").strip().splitlines()
+                raise RenderError("خطای اجرای Matplotlib: " + (msg[-1] if msg else "ناشناخته"))
+            files = sorted(os.path.join(td, f) for f in os.listdir(td) if f.endswith(".png"))
+            if not files:
+                raise RenderError("اسکریپت Matplotlib هیچ شکلی تولید نکرد")
+            pngs = []
+            for f in files:
+                with open(f, "rb") as fh:
+                    pngs.append(fh.read())
+            return _combine_pngs(pngs)
+
+    import matplotlib
+    matplotlib.use("Agg")
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+    import matplotlib.pyplot as plt
+    import numpy as np
+
+    def _safe_import(name, globals_=None, locals_=None, fromlist=(), level=0):
+        root = name.split(".")[0]
+        if name not in _MPL_ALLOWED_MODULES and root not in _MPL_ALLOWED_MODULES:
+            raise ImportError(f"واردات مجاز نیست: {name}")
+        mod = importlib.import_module(name)
+        return importlib.import_module(root) if not fromlist else mod
+
+    built = dict(_MPL_SAFE_BUILTINS)
+    built["__import__"] = _safe_import
+
+    with _MPL_LOCK:
+        ns: Dict[str, Any] = {
+            "plt": plt, "np": np, "numpy": np, "math": math,
+            "Figure": Figure, "FigureCanvasAgg": FigureCanvasAgg,
+            "__builtins__": built, "__name__": "__plot__",
+        }
+        old_show, old_pause, old_ion = plt.show, plt.pause, plt.ion
+        plt.show = lambda *a, **k: None
+        plt.pause = lambda *a, **k: None
+        plt.ion = lambda *a, **k: None
+        plt.close("all")
+        try:
+            exec(compile(tree, "<user_plot>", "exec"), ns, ns)
+            figs: List[bytes] = []
+            seen_figs = set()
+            for v in ns.values():
+                if isinstance(v, Figure) and id(v) not in seen_figs:
+                    seen_figs.add(id(v))
+                    if v.canvas is None:
+                        FigureCanvasAgg(v)
+                    buf = io.BytesIO()
+                    v.savefig(buf, format="png", dpi=dpi, bbox_inches="tight")
+                    figs.append(buf.getvalue())
+            for i in plt.get_fignums():
+                fig = plt.figure(i)
+                if id(fig) not in seen_figs:
+                    seen_figs.add(id(fig))
+                    buf = io.BytesIO()
+                    fig.savefig(buf, format="png", dpi=dpi, bbox_inches="tight")
+                    figs.append(buf.getvalue())
+            if not figs:
+                raise RenderError("اسکریپت Matplotlib هیچ شکلی تولید نکرد (plt.figure/plt.plot؟)")
+            return _combine_pngs(figs)
+        finally:
+            plt.show, plt.pause, plt.ion = old_show, old_pause, old_ion
+            plt.close("all")
+
+
+# ----------------------------------------------------------------------------
+# کارت خطای گرافیکی و دیسپچر هوشمند
+# ----------------------------------------------------------------------------
+def render_error_png(
+    title: str,
+    detail: str = "",
+    snippet: str = "",
+    width: int = 780,
+    height: int = 400,
+    dpi: int = 120,
+) -> bytes:
+    svg = SVG(width, height)
+    svg.rect(0, 0, width, height, fill="#fef2f2")
+    svg.rect(0, 0, width, 56, fill="#dc2626")
+    svg.poly([(30, 14), (46, 42), (14, 42)], fill="#ffffff")
+    svg.text(30, 38, "!", size=19, anchor="middle", weight="bold", fill="#dc2626")
+    svg.text(60, 36, title, size=16.5, weight="bold", fill="#ffffff")
+    y = 90
+    for line in textwrap.wrap(str(detail), width=78) or [""]:
+        svg.text(34, y, line, size=12.5, fill="#7f1d1d")
+        y += 22
+        if y > height - 140:
+            break
+    if snippet:
+        y += 6
+        svg.rect(28, y - 18, width - 56, min(height - y - 18, 140),
+                 fill="#ffffff", stroke="#fca5a5", sw=1.2, rx=8)
+        yy = y + 2
+        for line in str(snippet).splitlines()[:7]:
+            svg.text(40, yy, line[:108], size=10.5, fill="#991b1b", mono=True)
+            yy += 16
+    svg.text(width - 20, height - 12, f"chart-engine v{__version__}", size=10,
+             anchor="end", fill="#b91c1c")
+    return svg_to_png(svg.finish(), dpi)
+
+
+def classify_code(code: str, block_tag: str = "") -> str:
+    tag = (block_tag or "").strip().lower()
+    s = code.strip()
+    tag_map = {
+        "python": "matplotlib", "py": "matplotlib", "matplotlib": "matplotlib",
+        "python-plot": "matplotlib",
+        "mermaid": "flowchart", "dot": "flowchart", "graphviz": "flowchart",
+        "flowchart": "flowchart", "graph": "flowchart",
+        "fsm": "fsm", "state": "fsm", "mealy": "fsm", "moore": "fsm",
+        "plot-polar": "polar", "polar": "polar",
+        "plot-multi": "multi", "multi": "multi", "multipanel": "multi",
+        "plot-oblique": "oblique", "oblique": "oblique",
+        "plot3d-implicit": "implicit3d", "implicit3d": "implicit3d",
+        "implicit": "implicit3d", "quadric": "implicit3d",
+        "plot3d": "surface3d", "3d": "surface3d", "surface": "surface3d",
+        "diagram3d": "surface3d",
+        "tikz": "plot2d", "pgfplots": "plot2d", "plot": "plot2d",
+        "plot2d": "plot2d", "axis": "plot2d",
+    }
+    if tag in tag_map:
+        return tag_map[tag]
+    if tag:
+        m = re.search(
+            r"(python|mermaid|dot|graphviz|plot3d-implicit|implicit|plot-polar|polar|"
+            r"plot-multi|multi|plot-oblique|oblique|plot3d|3d|pgfplots|tikz|plot2d|"
+            r"flowchart|fsm|state|mealy|moore)", tag)
+        if m:
+            return tag_map.get(m.group(1), "plot2d")
+
+    low = s.lower()
+    if s.startswith("{"):
+        if '"panels"' in s:
+            return "multi"
+        if '"curves"' in s:
+            return "polar"
+        if '"angle_deg"' in s or ('"points"' in s and '"u"' in s):
+            return "oblique"
+
+    if (re.search(r"^\s*(?:import\s+matplotlib|from\s+matplotlib|import\s+numpy|from\s+numpy)",
+                  s, re.I | re.M)
+            or re.search(r"\bplt\s*\.\s*\w+", s)
+            or re.search(r"\bpyplot\s*\.", s)):
+        if not re.search(r"\\begin\{|\\addplot", s):
+            return "matplotlib"
+
+    if (re.search(r"^\s*(?:flowchart|graph|stateDiagram(?:-v2)?)\b", s, re.I | re.M)
+            or "-->" in s
+            or re.search(r"^\s*(?:strict\s+)?(?:di)?graph\b[^{;\n]*\{", s, re.I | re.M)):
+        if not re.search(r"\\addplot|\\begin\{axis\}", s):
+            if (re.search(r"^\s*stateDiagram", s, re.I | re.M)
+                    or re.search(r"^\s*(?:init(?:ial)?|accept(?:ing)?)\b", s, re.I | re.M)):
+                return "fsm"
+            return "flowchart"
+
+    if r"\addplot3" in s or "addplot3" in low:
+        return "surface3d"
+    if r"\addplot" in s or r"\begin{axis}" in s:
+        return "plot2d"
+    if re.search(r"\btheta\b|θ", s) and re.search(r"^\s*r\s*(?:\([^)]*\))?\s*=", s, re.I | re.M):
+        return "polar"
+    if re.fullmatch(r"[^<>]*", s) and "\n" not in s and len(s) < 400:
+        if re.search(r"\bx\b", s) and re.search(r"\by\b", s) and re.search(r"\bz\b", s):
+            return "implicit3d"
+        if re.search(r"\bx\b", s) and re.search(r"\by\b", s):
+            return "surface3d"
+        if re.search(r"[a-zA-Z_]\w*\s*[(^]|\b(sin|cos|tan|exp|log|ln|sqrt)\b", s):
+            return "plot2d"
+    return "unknown"
+
+
+@dataclass
+class RenderResult:
+    png: bytes
+    kind: str
+    warnings: List[str] = field(default_factory=list)
+    meta: Dict[str, Any] = field(default_factory=dict)
+
+    def save(self, path: str) -> str:
+        with open(path, "wb") as fh:
+            fh.write(self.png)
+        return path
+
+    @property
+    def ok(self) -> bool:
+        return self.kind != "error"
+
+
+def render(
+    code: str,
+    block_tag: str = "",
+    *,
+    width: Optional[int] = None,
+    height: Optional[int] = None,
+    dpi: int = 150,
+    mode: str = "auto",
+    strict: bool = False,
+    isolated_matplotlib: bool = False,
+    allow_unsafe_python: bool = False,
+    azim: float = -60.0,
+    elev: float = 28.0,
+    colorbar: bool = True,
+    **kw,
+) -> RenderResult:
+    kind = classify_code(code, block_tag)
+    warnings: List[str] = []
+    if kind == "unknown":
+        if strict:
+            raise RenderError("نوع کد نمودار تشخیص داده نشد")
+        return RenderResult(
+            render_error_png(
+                "نوع کد تشخیص داده نشد",
+                "از تگ‌های plot2d / plot-polar / plot-multi / plot-oblique / plot3d / "
+                "plot3d-implicit / mermaid / fsm استفاده کنید.",
+                snippet=code[:360],
+            ),
+            "error",
+            ["unknown format"],
+            {"tag": block_tag},
+        )
+    try:
+        if kind == "matplotlib":
+            data = run_matplotlib(code, dpi=dpi, isolated=isolated_matplotlib,
+                                  allow_unsafe_python=allow_unsafe_python)
+        elif kind == "flowchart":
+            data = render_flowchart(code, dpi=dpi, is_fsm=False)
+        elif kind == "fsm":
+            data = render_flowchart(code, dpi=dpi, is_fsm=True)
+        elif kind == "polar":
+            data = render_polar(code, width or 680, height or 640, dpi=dpi)
+        elif kind == "multi":
+            data = svg_to_png(build_multi_panel_svg(code, width or 760, height or 0).finish(), dpi)
+        elif kind == "oblique":
+            data = svg_to_png(build_oblique_svg(code, width or 680, height or 600).finish(), dpi)
+        elif kind == "implicit3d":
+            data = render_surface3d(code, width or 820, height or 620, dpi=dpi,
+                                    azim=azim, elev=elev, colorbar=colorbar,
+                                    force_implicit=True)
+        elif kind == "surface3d":
+            data = render_surface3d(
+                code, width or 820, height or 620, dpi=dpi,
+                mode=("wire" if mode == "wire" else "both" if mode == "both" else "surface"),
+                azim=azim, elev=elev, colorbar=colorbar,
+            )
+        else:
+            data = render_plot2d(code, width or 760, height or 500, dpi=dpi)
+    except Exception as exc:
+        logger.exception("render failed for kind=%s", kind)
+        if strict:
+            raise
+        return RenderResult(
+            render_error_png(f"خطا در رندر {kind}", str(exc), snippet=code[:360]),
+            "error",
+            [str(exc)],
+            {"kind": kind},
+        )
+    return RenderResult(data, kind, warnings, {"tag": block_tag})
+
+
+# ----------------------------------------------------------------------------
+# کلاس سازگار با موتور قبلی + متدهای تخصصی v3
+# ----------------------------------------------------------------------------
+class Diagram3DEngine:
+    """API عمومی — امضاهای قدیمی حفظ شده‌اند (سازگاری عقب‌رو 100%)."""
+
+    @staticmethod
+    def render_pgfplots_2d(code: str, width: int = 760, height: int = 500,
+                           dpi: int = 150) -> bytes:
+        return render_plot2d(code, width, height, dpi)
+
+    @staticmethod
+    def render_polar(code: str, width: int = 680, height: int = 640,
+                     dpi: int = 150) -> bytes:
+        return render_polar(code, width, height, dpi)
+
+    @staticmethod
+    def render_multi_panel(code: str, width: int = 760, height: int = 0,
+                           dpi: int = 150) -> bytes:
+        return svg_to_png(build_multi_panel_svg(code, width, height).finish(), dpi)
+
+    @staticmethod
+    def render_oblique(code: str, width: int = 680, height: int = 600,
+                       dpi: int = 150) -> bytes:
+        return svg_to_png(build_oblique_svg(code, width, height).finish(), dpi)
+
+    @staticmethod
+    def render_3d_surface(
+        expr: str = "sin(sqrt(x^2 + y^2))",
+        width: int = 820,
+        height: int = 620,
+        dpi: int = 150,
+        mode: str = "surface",
+        azim: float = -60.0,
+        elev: float = 28.0,
+        colorbar: bool = True,
+    ) -> bytes:
+        return render_surface3d(expr, width, height, dpi, mode=mode, azim=azim,
+                                elev=elev, colorbar=colorbar)
+
+    @staticmethod
+    def render_implicit_3d(code: str, width: int = 820, height: int = 620,
+                           dpi: int = 150) -> bytes:
+        return render_surface3d(code, width, height, dpi, force_implicit=True)
+
+    @staticmethod
+    def render_flowchart_mermaid(code: str, dpi: int = 150) -> bytes:
+        return render_flowchart(code, dpi, is_fsm=False)
+
+    @staticmethod
+    def render_fsm(code: str, dpi: int = 150) -> bytes:
+        return render_flowchart(code, dpi, is_fsm=True)
+
+    @staticmethod
+    def render_python_matplotlib(
+        py_code: str,
+        dpi: int = 150,
+        isolated: bool = False,
+        allow_unsafe_python: bool = False,
+    ) -> bytes:
+        return run_matplotlib(py_code, dpi=dpi, isolated=isolated,
+                              allow_unsafe_python=allow_unsafe_python)
+
+    @classmethod
+    def render_any_plot_or_3d(
+        cls,
+        code: str,
+        block_tag: str = "",
+        dpi: int = 150,
+        strict: bool = False,
+        allow_unsafe_python: bool = False,
+    ) -> bytes:
+        return render(code, block_tag, dpi=dpi, strict=strict,
+                      allow_unsafe_python=allow_unsafe_python).png
+
+    @staticmethod
+    def render_result(code: str, block_tag: str = "", **kw) -> RenderResult:
+        return render(code, block_tag, **kw)
+
+
+PlotAnd3DEngine = Diagram3DEngine          # نام مستعار سازگاری 100%
+
+
+# ----------------------------------------------------------------------------
+# خودآزمایی + گالری دمو
+# ----------------------------------------------------------------------------
+def _self_test() -> None:
+    """آزمون‌های سریع هسته ریاضی/پارسرها (بدون نیاز به backend رستر)."""
+    assert abs(safe_eval("2pi", {}) - 2 * math.pi) < 1e-12
+    assert abs(safe_eval("1e-3", {}) - 0.001) < 1e-15
+    assert abs(safe_eval("log10(100)", {}) - 2.0) < 1e-12
+    assert abs(safe_eval(r"\frac{1}{2}+\sqrt{9}", {}) - 3.5) < 1e-12
+    assert safe_eval("2^3^2", {}) == 512.0
+    assert safe_eval("-2^2", {}) == -4.0
+    assert safe_eval("x^2", {"x": 3}) == 9.0
+    assert abs(safe_eval("sin(pi/2)", {}) - 1.0) < 1e-12
+    try:
+        safe_eval("atan2(1)", {})
+        raise AssertionError("arity check failed")
+    except EvalError:
+        pass
+    try:
+        safe_eval("unknown_func(1)", {})
+        raise AssertionError("unknown function check failed")
+    except EvalError:
+        pass
+    assert _HEX_RE.match(to_hex("green!60!black"))
+    assert abs(detect_polar_period(compile_expression("sin(2.5*theta)")) - 4 * math.pi) < 1e-9
+    assert abs(detect_polar_period(compile_expression("2+sin(2.4*theta)")) - 10 * math.pi) < 1e-9
+    assert abs(detect_polar_period(compile_expression("sin(8*theta/5)")) - 10 * math.pi) < 1e-9
+    assert normalize_expression("r(theta) = 2+sin(theta)").startswith("2+")
+    ax, ss = parse_pgfplots(r"\begin{axis}\addplot {\frac{1}{x^2}};\addplot {e^{-x^2}};\end{axis}")
+    assert len(ss) == 2
+    s3 = parse_3d("{x^2+y^2+z^2-1}")
+    assert s3.kind == "implicit"
+    nn, ee, dd = parse_flowchart("init S0\naccept S2\nS0 -->|0/0| S1\nS1 -->|1/1| S2", is_fsm=True)
+    assert len(nn) == 3 and len(ee) == 2
+    assert any(n.initial for n in nn) and any(n.shape == "doublecircle" for n in nn)
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    _self_test()
+    print("self-test: OK")
+    out_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "demo_outputs_v3")
+    os.makedirs(out_dir, exist_ok=True)
+    demos = {
+        "v3_01_analytic_2d.png": (
+            "plot2d",
+            r"""\begin{axis}[domain=-3:3, ymin=-3, ymax=4, axis lines=middle, inline labels=true,
+title={توابع نمایی و لگاریتمی}]
+\addplot[blue, thick] {exp(x)};
+\addplot[red, thick] {ln(x)};
+\addplot[green!60!black, dashed] {x};
+\addlegendentry{y = e^x}
+\addlegendentry{y = \ln(x)}
+\addlegendentry{y = x}
+\end{axis}""",
+        ),
+        "v3_02_nested_frac_even_pole.png": (
+            "plot2d",
+            r"""\begin{axis}[domain=-3:3, ymin=-2, ymax=8, title={آزمون کسر تودرتو و قطب زوج}]
+\addplot[blue, thick] {\frac{1}{x^2}};
+\addplot[red, dashed] {e^{-x^2}};
+\addlegendentry{1/x^2}
+\addlegendentry{e^{-x^2}}
+\end{axis}""",
+        ),
+        "v3_03_polar_rational.png": (
+            "plot-polar",
+            "title: رُز قطبی با دوره خودکار 10π\nr(theta) = 2 + sin(2.4*theta)",
+        ),
+        "v3_04_multi_compton.png": (
+            "plot-multi",
+            json.dumps({
+                "title": "طیف پراکندگی کامپتون (محور مشترک)",
+                "xlabel": "Wavelength (pm)",
+                "ylabel": "Intensity",
+                "domain": [68, 78],
+                "vlines": [70.9],
+                "panels": [
+                    {"label": "φ = 0°", "expr": "exp(-((x-70.9)/0.45)^2)", "peak": 70.9},
+                    {"label": "φ = 90°",
+                     "expr": "0.6*exp(-((x-70.9)/0.45)^2) + 0.9*exp(-((x-73.3)/0.5)^2)",
+                     "peak": 73.3},
+                    {"label": "φ = 135°",
+                     "expr": "0.4*exp(-((x-70.9)/0.45)^2) + 1.0*exp(-((x-75.0)/0.55)^2)",
+                     "peak": 75.0},
+                ],
+            }),
+        ),
+        "v3_05_implicit_3d_ellipsoid.png": (
+            "plot3d-implicit",
+            "[domain=-2.5:2.5, title={بیضی‌گون ضمنی}] {x^2/4 + y^2/2.25 + z^2 - 1}",
+        ),
+        "v3_06_fsm_mealy.png": (
+            "fsm",
+            "init S0\naccept S2\nS0 -->|0/0| S0\nS0 -->|1/0| S1\n"
+            "S1 -->|0/1| S0\nS1 -->|1/1| S2\nS2 -->|0/0, 1/0| S1",
+        ),
+        "v3_07_mermaid_graph_td.png": (
+            "mermaid",
+            "graph TD\nA[ورودی] --> B{شرط}\nB -->|بله| C[خروجی]\nB -->|خیر| A",
+        ),
+        "v3_08_3d_sombrero.png": (
+            "plot3d",
+            r"""\addplot3[domain=-6:6, y domain=-6:6, samples=52,
+title={سطح کلاه مکزیکی}] {sin(sqrt(x^2+y^2))}""",
+        ),
+        "v3_09_3d_torus.png": (
+            "plot3d",
+            r"\addplot3[domain=0:6.283, y domain=0:6.283, samples=44] "
+            r"({(2+cos(u))*cos(v)}, {(2+cos(u))*sin(v)}, {sin(u)})",
+        ),
+        "v3_10_2d_param.png": (
+            "plot2d",
+            r"""\begin{axis}[domain=0:6.283, samples=400, title={منحنی پارامتری لیساژو}]
+\addplot[purple, line width=1.4pt] ({sin(3*t)}, {sin(4*t)});
+\addplot[only marks, mark=*, orange] coordinates {(0,0) (0.5,0.8) (1,0.2) (1.5,-0.6)};
+\end{axis}""",
+        ),
+        "v3_11_matplotlib.png": (
+            "python",
+            "import matplotlib.pyplot as plt\n"
+            "import numpy as np\n"
+            "x = np.linspace(0, 4*np.pi, 400)\n"
+            "fig, ax = plt.subplots(figsize=(6,4))\n"
+            "ax.plot(x, np.sin(x)*np.exp(-x/8), label='damped')\n"
+            "ax.fill_between(x, 0, np.sin(x)*np.exp(-x/8), alpha=.2)\n"
+            "ax.set_title('Matplotlib sandbox')\n"
+            "ax.legend()\n"
+            "plt.show()",
+        ),
+        "v3_12_error_card.png": (
+            "plot2d",
+            r"\begin{axis}\addplot {unknown_func(q)};\end{axis}",
+        ),
+    }
+    print(f"chart-engine v{__version__} — ساخت گالری تست در {out_dir}")
+    for fname, (tag, code) in demos.items():
+        extra = {"allow_unsafe_python": True} if tag == "python" else {}
+        res = render(code, tag, dpi=140, **extra)
+        res.save(os.path.join(out_dir, fname))
+        print(f"  [{'OK ' if res.ok else 'ERR'}] {fname:34s} kind={res.kind}")
+    print("پایان.")
