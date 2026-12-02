@@ -4,7 +4,7 @@ import os
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -22,20 +22,29 @@ SHIM = """
 window.__MCW_PREVIEW = true;
 function _j(url, body){
   return fetch(url, body !== undefined ? {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)} : {})
-    .then(function(r){ return r.json(); });
+    .then(function(r){
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    });
 }
 window.pywebview = { api: {
   get_capabilities: function(){ return _j('/api/capabilities', {}); },
   check_fonts: function(n){ return _j('/api/check_fonts', {names: n}); },
   get_default_folder: function(){ return _j('/api/default_folder').then(function(r){ return r.path; }); },
+  render_preview: function(c, f, force){ return _j('/api/preview', {content: c, font_fa: f, force: force}); },
   validate_document: function(c){ return _j('/api/validate', {content: c}); },
   check_target: function(f, n){ return _j('/api/check_target', {folder: f, filename: n}); },
-  start_generation: function(p){ p.folder = ''; return _j('/api/start_generation', p); },
+  start_generation: function(p){ return _j('/api/start_generation', p); },
   poll_generation: function(id){ return _j('/api/poll/' + id); },
   select_output_folder: function(){ return Promise.resolve({success:false, error:'انتخاب پوشه فقط در نسخهٔ دسکتاپ (PyWebView) ممکن است؛ خروجی در پوشهٔ preview_out ذخیره می‌شود.'}); },
   open_file: function(p){
     var b = String(p).split(/[\\\\/]/).pop();
-    window.open('/download/' + encodeURIComponent(b), '_blank');
+    var link = document.createElement('a');
+    link.href = '/download/' + encodeURIComponent(b);
+    link.download = b;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
     return Promise.resolve({success:true});
   },
   set_dirty: function(v){ return Promise.resolve(true); }
@@ -74,7 +83,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             n = int(self.headers.get("Content-Length") or 0)
             raw = self.rfile.read(n) if n else b"{}"
-            return json.loads(raw.decode("utf-8") or "{}")
+            data = json.loads(raw.decode("utf-8") or "{}")
+            return data if isinstance(data, dict) else {}
         except Exception:
             return {}
 
@@ -90,11 +100,11 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/download/"):
             name = os.path.basename(path[len("/download/"):])
             fp = PREVIEW_OUT / name
-            if fp.is_file():
+            if fp.suffix.lower() == ".docx" and fp.is_file() and not fp.is_symlink():
                 data = fp.read_bytes()
                 self._send(200, data,
                            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                           {"Content-Disposition": f'attachment; filename="{name}"'})
+                           {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(name, safe='')}"})
             else:
                 self._json({"error": "file not found"}, 404)
             return
@@ -114,15 +124,17 @@ class Handler(BaseHTTPRequestHandler):
             self._json(API.get_capabilities()); return
         if path == "/api/check_fonts":
             self._json(API.check_fonts(body.get("names") or [])); return
+        if path == "/api/preview":
+            self._json(API.render_preview(body.get("content", ""), body.get("font_fa"), body.get("force") is True))
+            return
         if path == "/api/validate":
             self._json(API.validate_document(body.get("content", ""))); return
         if path == "/api/check_target":
-            folder = body.get("folder") or str(PREVIEW_OUT)
-            self._json(API.check_target(folder, body.get("filename", ""))); return
+            self._json(API.check_target(str(PREVIEW_OUT), body.get("filename", ""))); return
         if path == "/api/start_generation":
             params = dict(body)
             params["folder"] = str(PREVIEW_OUT)
-            params.setdefault("overwrite", True)
+            params.setdefault("overwrite", False)
             self._json(API.start_generation(params)); return
         if path == "/api/open_file":
             p = body.get("filepath", "")

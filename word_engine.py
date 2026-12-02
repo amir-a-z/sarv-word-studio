@@ -194,6 +194,7 @@ _EN_CITATION_RE = re.compile(r"^[0-9]+\.\s*[A-Za-z]")
 _MULTILEVEL_HEADING_RE = re.compile(
     r"^(?:[1-9][0-9]*|[۱-۹][۰-۹]*)\.(?:[0-9]+|[۰-۹]+)(?:\.(?:[0-9]+|[۰-۹]+))*\.?\s+"
 )
+_PERSIAN_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789")
 _NUMBERED_LIST_RE = re.compile(r"^([0-9۰-۹]+)[.)]\s+(.*)$")
 _PERSIAN_CHAR_RE = re.compile(r"[\u0600-\u06FF\uFB50-\uFDFF\uFE70-\uFEFF]")
 _BULLET_MATH_RE = re.compile(r"^[-•*]\s*(\\\[[\s\S]+?\\\]|\$\$[\s\S]+?\$\$)\s*$")
@@ -1845,8 +1846,9 @@ class WordDocumentBuilder:
             return {"success": False, "filepath": "", "errors": errors,
                     "warnings": warnings, "unsupported_blocks": unsupported_blocks}
 
-        out_path = Path(output_file).resolve()
-        if not overwrite and out_path.exists():
+        requested = Path(output_file)
+        out_path = requested.parent.resolve() / requested.name
+        if not overwrite and (out_path.exists() or out_path.is_symlink()):
             return {
                 "success": False, "needs_confirmation": True, "filepath": str(out_path),
                 "error": "فایل همنام در پوشهٔ مقصد وجود دارد.",
@@ -1987,7 +1989,7 @@ class WordDocumentBuilder:
         try:
             out_path.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp_name = tempfile.mkstemp(dir=str(out_path.parent),
-                                            prefix=f".{out_path.stem}_", suffix=".tmp")
+                                            prefix=".mcw_", suffix=".tmp")
             os.close(fd)
             tmp_path = Path(tmp_name)
             doc.save(str(tmp_path))
@@ -1997,8 +1999,24 @@ class WordDocumentBuilder:
                 if bad is not None or "word/document.xml" not in zf.namelist():
                     raise RuntimeError(f"فایل DOCX ساخته‌شده نامعتبر است ({bad or 'missing document.xml'}).")
 
-            os.replace(str(tmp_path), str(out_path))
-            tmp_path = None
+            if overwrite:
+                os.replace(tmp_path, out_path)
+                tmp_path = None
+            else:
+                try:
+                    # Publish the completed file without replacing a file created during rendering.
+                    if os.name == "nt":
+                        # Windows rename fails if the destination already exists.
+                        tmp_path.rename(out_path)
+                        tmp_path = None
+                    else:
+                        os.link(tmp_path, out_path)
+                except FileExistsError:
+                    return {
+                        "success": False, "needs_confirmation": True, "filepath": str(out_path),
+                        "error": "فایل همنام در پوشهٔ مقصد وجود دارد.",
+                        "errors": errors, "warnings": warnings, "unsupported_blocks": unsupported_blocks,
+                    }
             dur_ms = int((time.time() - t0) * 1000)
             _report(100, "تکمیل شد")
             return {
@@ -2217,6 +2235,11 @@ def sanitize_filename(filename: str) -> Tuple[str, List[str]]:
         problems.append("نام فایل بیش از حد طولانی است (حداکثر ۱۲۰ کاراکتر).")
         stem = stem[:120].rstrip(" .") or "output"
 
+    encoded_stem = stem.encode("utf-8")
+    if len(encoded_stem) > 250:
+        problems.append("نام فایل برای سیستم فایل طولانی بود و کوتاه شد.")
+        stem = encoded_stem[:250].decode("utf-8", "ignore").rstrip(" .") or "output"
+
     return f"{stem}.docx", problems
 
 
@@ -2231,15 +2254,8 @@ def validate_output_folder(folder: str) -> Tuple[bool, str]:
             return False, f"پوشه مقصد وجود ندارد: {p}"
         if not p.is_dir():
             return False, "مسیر انتخاب‌شده یک فایل است، نه پوشه."
-        probe = p / f".mcw_write_test_{os.getpid()}_{int(time.time() * 1000) & 0xFFFF}.tmp"
-        try:
-            probe.write_text("ok", encoding="utf-8")
-        finally:
-            try:
-                if probe.exists():
-                    probe.unlink()
-            except OSError:
-                pass
+        with tempfile.TemporaryFile(dir=p, prefix=".mcw_write_test_") as probe:
+            probe.write(b"ok")
         return True, ""
     except PermissionError:
         return False, f"مجوز نوشتن در پوشه مقصد وجود ندارد: {raw}"
@@ -2356,7 +2372,7 @@ def validate_document(content: str) -> dict:
 # Safe, Line-Synced Live Preview HTML Renderer
 # ---------------------------------------------------------------------------
 
-_PREVIEW_MATH_SYMS = (
+_PREVIEW_MATH_SYMS = sorted((
     (r"\alpha", "α"), (r"\beta", "β"), (r"\gamma", "γ"), (r"\delta", "δ"),
     (r"\theta", "θ"), (r"\lambda", "λ"), (r"\mu", "μ"), (r"\pi", "π"),
     (r"\sigma", "σ"), (r"\phi", "φ"), (r"\omega", "ω"), (r"\Omega", "Ω"),
@@ -2365,17 +2381,17 @@ _PREVIEW_MATH_SYMS = (
     (r"\cdot", "·"), (r"\approx", "≈"), (r"\leq", "≤"), (r"\geq", "≥"),
     (r"\le", "≤"), (r"\ge", "≥"), (r"\neq", "≠"), (r"\implies", "⇒"),
     (r"\to", "→"), (r"\partial", "∂"),
-)
+), key=lambda pair: -len(pair[0]))
 
 
-def _preview_math_html(tex: str) -> str:
-    s = (tex or "").strip()
+def _preview_math_html(tex: str, display: bool = False) -> str:
+    raw = (tex or "").strip()
     for a, b in ((r"\[", r"\]"), ("$$", "$$"), (r"\(", r"\)"), ("$", "$")):
-        if s.startswith(a) and s.endswith(b) and len(s) >= len(a) + len(b):
-            s = s[len(a): -len(b)].strip()
+        if raw.startswith(a) and raw.endswith(b) and len(raw) >= len(a) + len(b):
+            raw = raw[len(a): -len(b)].strip()
             break
-    s = re.sub(r"\\(?:text|mathrm|mathbf|operatorname)\{([^{}]*)\}", r"\1", s)
-    for cmd, sym in sorted(_PREVIEW_MATH_SYMS, key=lambda t: -len(t[0])):
+    s = re.sub(r"\\(?:text|mathrm|mathbf|operatorname)\{([^{}]*)\}", r"\1", raw)
+    for cmd, sym in _PREVIEW_MATH_SYMS:
         s = s.replace(cmd, sym)
     esc = _html.escape(s)
     esc = re.sub(
@@ -2387,49 +2403,45 @@ def _preview_math_html(tex: str) -> str:
     esc = re.sub(r"_\{([^{}]+)\}", r"<sub>\1</sub>", esc)
     esc = re.sub(r"\^([A-Za-z0-9])", r"<sup>\1</sup>", esc)
     esc = re.sub(r"_([A-Za-z0-9])", r"<sub>\1</sub>", esc)
-    return esc
+    cls = "omml-display" if display else "omml-inline"
+    return f'<span class="{cls}" dir="ltr" data-tex="{_html.escape(raw, quote=True)}">{esc}</span>'
 
 
 def _preview_inline_html(text: str) -> str:
-    s = _normalize_escaped_math_delimiters(text or "")
     out: List[str] = []
-    pos = 0
-    for m in _FORMULA_SPAN_RE.finditer(s):
-        if m.start() > pos:
-            out.append(_preview_plain_md(s[pos:m.start()]))
-        tok = m.group(0)
-        cls = "omml-display" if tok.startswith((r"\[", "$$")) else "omml-inline"
-        out.append(f'<span class="{cls}" dir="ltr">{_preview_math_html(tok)}</span>')
-        pos = m.end()
-    if pos < len(s):
+    for is_code, payload in _iter_code_spans(text or ""):
+        if is_code:
+            out.append(f'<code class="inline-code" dir="ltr">{_html.escape(payload)}</code>')
+            continue
+        s = _normalize_escaped_math_delimiters(payload)
+        pos = 0
+        for match in _FORMULA_SPAN_RE.finditer(s):
+            out.append(_preview_plain_md(s[pos:match.start()]))
+            tex = match.group(0)
+            out.append(_preview_math_html(tex, display=tex.startswith((r"\[", "$$"))))
+            pos = match.end()
         out.append(_preview_plain_md(s[pos:]))
     return "".join(out)
 
 
 def _preview_plain_md(text: str) -> str:
     out: List[str] = []
-    for is_code, payload in _iter_code_spans(text):
-        if is_code:
-            out.append(f'<code class="inline-code" dir="ltr">{_html.escape(payload)}</code>')
+    for tok in _INLINE_EMPH_RE.split(text):
+        if not tok:
             continue
-        if not payload:
-            continue
-        for tok in _INLINE_EMPH_RE.split(payload):
-            if not tok:
-                continue
-            if tok.startswith("***") and tok.endswith("***") and len(tok) > 6:
-                out.append(f"<strong><em>{_html.escape(tok[3:-3])}</em></strong>")
-            elif tok.startswith("**") and tok.endswith("**") and len(tok) > 4:
-                out.append(f"<strong>{_html.escape(tok[2:-2])}</strong>")
-            elif tok.startswith("*") and tok.endswith("*") and len(tok) > 2:
-                out.append(f"<em>{_html.escape(tok[1:-1])}</em>")
-            else:
-                escaped = _html.escape(tok)
-                escaped = _FIG_REF_RE.sub(
-                    lambda fm: f'<span class="inline-code" dir="ltr">🖼 fig:{_html.escape(fm.group(1))}</span>',
-                    escaped,
-                )
-                out.append(escaped)
+        if tok.startswith("***") and tok.endswith("***") and len(tok) > 6:
+            out.append(f"<strong><em>{_html.escape(tok[3:-3])}</em></strong>")
+        elif tok.startswith("**") and tok.endswith("**") and len(tok) > 4:
+            out.append(f"<strong>{_html.escape(tok[2:-2])}</strong>")
+        elif tok.startswith("*") and tok.endswith("*") and len(tok) > 2:
+            out.append(f"<em>{_html.escape(tok[1:-1])}</em>")
+        else:
+            escaped = _html.escape(tok)
+            escaped = _FIG_REF_RE.sub(
+                lambda fm: f'<span class="inline-code" dir="ltr">🖼 fig:{_html.escape(fm.group(1))}</span>',
+                escaped,
+            )
+            out.append(escaped)
     return "".join(out)
 
 
@@ -2467,7 +2479,7 @@ def render_preview_html(content: str, font_fa: str = "B Nazanin") -> dict:
         if blk.kind == "math_block" or (blk.kind == "fenced" and blk.tag in _MATH_FENCE_TAGS):
             parts.append(
                 f'<div class="doc-math-block" dir="ltr" data-line="{ls}" data-line-start="{ls}" data-line-end="{le}">'
-                f'<span class="omml-display">{_preview_math_html(blk.body)}</span></div>'
+                f'{_preview_math_html(blk.body, display=True)}</div>'
             )
             continue
 
@@ -2584,7 +2596,7 @@ def render_preview_html(content: str, font_fa: str = "B Nazanin") -> dict:
                         f'{_preview_inline_html(mm.group(2).strip())}</li>'
                     )
                     i += 1
-                start_attr = f' start="{_html.escape(first_num)}"' if first_num.isdigit() else ""
+                start_attr = f' start="{first_num.translate(_PERSIAN_DIGITS)}"'
                 parts.append(
                     f'<ol class="doc-list doc-ol"{start_attr} data-line="{l_start}" data-line-start="{l_start}" '
                     f'data-line-end="{ls + i - 1}">{"".join(items)}</ol>'
