@@ -80,10 +80,11 @@ except Exception as _e:
     _IMPORT_ERRORS["engine_circuit"] = f"{type(_e).__name__}: {_e}"
 
 try:
-    from engine_plots_3d import Diagram3DEngine
+    from engine_plots_3d import Diagram3DEngine, PLOT_FENCE_TAGS
     _HAS_PLOT_ENGINE = True
 except Exception as _e:
     Diagram3DEngine = None  # type: ignore[assignment]
+    PLOT_FENCE_TAGS = frozenset()
     _HAS_PLOT_ENGINE = False
     _IMPORT_ERRORS["engine_plots_3d"] = f"{type(_e).__name__}: {_e}"
 
@@ -239,6 +240,10 @@ _FIG_REF_RE = re.compile(
     r"(?:\s*\|\s*width\s*=\s*(\d+(?:\.\d+)?))?"
     r"\s*\]\]"
 )
+_MD_IMAGE_RE = re.compile(r"!\[(?P<alt>[^\]\n]*)\]\((?P<image><[^>\n]+>|[^\s()]+)\)")
+_DOC_IMAGE_RE = re.compile(_FIG_REF_RE.pattern + "|" + _MD_IMAGE_RE.pattern)
+_EMBEDDED_IMAGE_RE = re.compile(r"data:image/(?:png|jpeg|gif|webp);base64,([A-Za-z0-9+/=]+)", re.I)
+_MAX_MARKDOWN_IMAGE_BYTES = 16_000_000
 
 _MATH_FENCE_TAGS = frozenset({"math", "latex", "equation", "tex"})
 _CIRCUIT_FENCE_TAGS = CIRCUIT_FENCE_TAGS or frozenset({
@@ -251,7 +256,7 @@ _CIRCUIT_FENCE_TAGS = CIRCUIT_FENCE_TAGS or frozenset({
     "tikz-latex", "xelatex", "latex-tikz",
     "composite", "blockdiag", "blockdiagram", "block", "sequential", "control",
 })
-_PLOT_FENCE_TAGS = frozenset({
+_PLOT_FENCE_TAGS = PLOT_FENCE_TAGS or frozenset({
     "plot2d", "plot", "pgfplots", "axis",
     "plot-polar", "polar",
     "plot-multi", "multi", "multipanel",
@@ -1099,6 +1104,34 @@ def _validate_and_measure_image(png_bytes: Any) -> Tuple[bytes, Optional[Tuple[i
     return raw, None
 
 
+def _read_markdown_image(destination: str, folder: Path) -> bytes:
+    from PIL import Image
+
+    dest = destination[1:-1] if destination.startswith("<") else destination
+    embedded = _EMBEDDED_IMAGE_RE.fullmatch(dest)
+    if embedded:
+        if len(embedded[1]) > 4 * ((_MAX_MARKDOWN_IMAGE_BYTES + 2) // 3):
+            raise ValueError("حجم تصویر Markdown بیش از حد مجاز است.")
+        data = base64.b64decode(embedded[1], validate=True)
+    else:
+        path = Path(dest)
+        if path.is_absolute() or ":" in dest or dest.startswith("\\"):
+            raise ValueError("مسیر تصویر باید نسبت به پوشهٔ سند باشد یا دادهٔ تصویر داخل Markdown قرار بگیرد.")
+        path = (folder / path).resolve()
+        if not path.is_relative_to(folder) or not path.is_file():
+            raise ValueError("فایل تصویر در پوشهٔ مقصد سند یافت نشد.")
+        with path.open("rb") as stream:
+            data = stream.read(_MAX_MARKDOWN_IMAGE_BYTES + 1)
+    if len(data) > _MAX_MARKDOWN_IMAGE_BYTES:
+        raise ValueError("حجم تصویر Markdown بیش از حد مجاز است.")
+    with Image.open(io.BytesIO(data), formats=["PNG", "JPEG", "GIF", "WEBP"]) as image:
+        if image.width * image.height > 32_000_000 or max(image.size) > 16_384:
+            raise ValueError("ابعاد تصویر Markdown بیش از حد مجاز است.")
+        output = io.BytesIO()
+        image.convert("RGBA").save(output, "PNG")
+        return output.getvalue()
+
+
 # ---------------------------------------------------------------------------
 # Main Document Builder Orchestrator (v3.2.1)
 # ---------------------------------------------------------------------------
@@ -1260,7 +1293,7 @@ class WordDocumentBuilder:
         return current_p
 
     def _insert_inline_picture(self, p, png_bytes: bytes, width_in: float, max_height_in: float = 3.8,
-                               svg: Optional[str] = None):
+                               svg: Optional[str] = None, alt: str = ""):
         raw_bytes, dims = _validate_and_measure_image(png_bytes)
         width_in = max(0.4, float(width_in))
         run = p.add_run()
@@ -1270,6 +1303,8 @@ class WordDocumentBuilder:
             picture = run.add_picture(io.BytesIO(raw_bytes), width=Inches(width_in))
         if svg:
             self._attach_vector_picture(p.part, picture._inline, svg)
+        if alt:
+            picture._inline.docPr.set("descr", alt)
 
     def _attach_vector_picture(self, document_part, inline, svg: str) -> None:
         blob = svg.encode("utf-8")
@@ -1379,15 +1414,31 @@ class WordDocumentBuilder:
                 # ۲) ارجاع شکل هیبریدی [[fig:id]]
                 pos = 0
                 plain_chunks: List[Tuple[str, Any]] = []
-                for fm in _FIG_REF_RE.finditer(payload):
+                for fm in _DOC_IMAGE_RE.finditer(payload):
                     if fm.start() > pos:
                         plain_chunks.append(("text", payload[pos:fm.start()]))
-                    plain_chunks.append(("fig", (fm.group(1), fm.group(2))))
+                    if fm["image"]:
+                        plain_chunks.append(("image", (fm["image"], fm["alt"])))
+                    else:
+                        plain_chunks.append(("fig", (fm.group(1), fm.group(2))))
                     pos = fm.end()
                 if pos < len(payload):
                     plain_chunks.append(("text", payload[pos:]))
 
                 for c_kind, c_val in plain_chunks:
+                    if c_kind == "image":
+                        dest, alt = c_val
+                        current_p = self._ensure_p(container, current_p, align, default_rtl, in_table_cell)
+                        try:
+                            data = _read_markdown_image(dest, self._image_folder)
+                            self._insert_inline_picture(
+                                current_p, data, width_in=cell_fig_width_in if in_table_cell else 4.8, alt=alt,
+                            )
+                        except (OSError, ValueError) as exc:
+                            errors.append({"type": "Markdown Image", "line": line_no, "source": alt[:80],
+                                           "error": str(exc)})
+                            add_styled_run(current_p, alt or "[تصویر]", size_pt=base_size, font_fa=self.font_fa)
+                        continue
                     if c_kind == "fig":
                         fid, w_str = c_val
                         if fid in self._fig_registry:
@@ -1926,6 +1977,7 @@ class WordDocumentBuilder:
 
         requested = Path(output_file)
         out_path = requested.parent.resolve() / requested.name
+        self._image_folder = out_path.parent
         if not overwrite and (out_path.exists() or out_path.is_symlink()):
             return {
                 "success": False, "needs_confirmation": True, "filepath": str(out_path),
@@ -2017,7 +2069,6 @@ class WordDocumentBuilder:
                     if self._is_visual_block(block):
                         png_bytes, w_in, vector = self._render_visual_block(block, warnings)
                         self._insert_centered_image(doc, png_bytes, caption=block.caption, width_in=w_in, svg=vector)
-                        stats["images"] += 1
                         continue
 
                     stats["code_blocks"] += 1
@@ -2060,6 +2111,7 @@ class WordDocumentBuilder:
                 except Exception:
                     pass
 
+        stats["images"] = len(doc.element.xpath(".//wp:inline"))
         _report(90, "ذخیره‌سازی اتمیک فایل خروجی…")
         tmp_path: Optional[Path] = None
         try:
@@ -2097,6 +2149,7 @@ class WordDocumentBuilder:
             _report(100, "تکمیل شد")
             return {
                 "success": True, "filepath": str(out_path),
+                "status": "partial" if errors or unsupported_blocks else "complete",
                 "errors": errors, "warnings": warnings,
                 "unsupported_blocks": unsupported_blocks,
                 "stats": stats, "duration_ms": dur_ms,
@@ -2162,6 +2215,7 @@ def build_word_document(
 
 def get_capabilities() -> dict:
     circuit = bool(_HAS_CIRCUIT_ENGINE and CircuitEngine.has_rasterizer())
+    plots = circuit and _HAS_PLOT_ENGINE
     composite = circuit and CircuitEngine.has_composite_backend()
     return {
         "version": __version__,
@@ -2183,14 +2237,14 @@ def get_capabilities() -> dict:
             "pcb": {"supported": circuit},
             "blockdiag": {"supported": circuit},
             "composite": {"supported": composite},
-            "plot2d": {"supported": _HAS_PLOT_ENGINE},
-            "plot-polar": {"supported": _HAS_PLOT_ENGINE},
-            "plot-multi": {"supported": _HAS_PLOT_ENGINE},
-            "plot-oblique": {"supported": _HAS_PLOT_ENGINE},
-            "plot3d": {"supported": _HAS_PLOT_ENGINE},
-            "plot3d-implicit": {"supported": _HAS_PLOT_ENGINE},
-            "mermaid": {"supported": _HAS_PLOT_ENGINE},
-            "fsm": {"supported": _HAS_PLOT_ENGINE},
+            "plot2d": {"supported": plots},
+            "plot-polar": {"supported": plots},
+            "plot-multi": {"supported": plots},
+            "plot-oblique": {"supported": plots},
+            "plot3d": {"supported": plots},
+            "plot3d-implicit": {"supported": plots},
+            "mermaid": {"supported": plots},
+            "fsm": {"supported": plots},
             "table": {"supported": True},
             "hybrid_figure": {"supported": True},
         },
@@ -2475,6 +2529,14 @@ def _preview_math_html(tex: str, display: bool = False) -> str:
         if raw.startswith(a) and raw.endswith(b) and len(raw) >= len(a) + len(b):
             raw = raw[len(a): -len(b)].strip()
             break
+    cls = "omml-display" if display else "omml-inline"
+    safe_tex = _html.escape(raw, quote=True)
+    if MathEngine is not None:
+        try:
+            mathml = MathEngine.latex_to_mathml(raw)
+            return f'<span class="{cls}" dir="ltr" data-has-mml="1" data-tex="{safe_tex}">{mathml}</span>'
+        except Exception:
+            pass
     s = re.sub(r"\\(?:text|mathrm|mathbf|operatorname)\{([^{}]*)\}", r"\1", raw)
     for cmd, sym in _PREVIEW_MATH_SYMS:
         s = s.replace(cmd, sym)
@@ -2488,8 +2550,7 @@ def _preview_math_html(tex: str, display: bool = False) -> str:
     esc = re.sub(r"_\{([^{}]+)\}", r"<sub>\1</sub>", esc)
     esc = re.sub(r"\^([A-Za-z0-9])", r"<sup>\1</sup>", esc)
     esc = re.sub(r"_([A-Za-z0-9])", r"<sub>\1</sub>", esc)
-    cls = "omml-display" if display else "omml-inline"
-    return f'<span class="{cls}" dir="ltr" data-tex="{_html.escape(raw, quote=True)}">{esc}</span>'
+    return f'<span class="{cls}" dir="ltr" data-tex="{safe_tex}">{esc}</span>'
 
 
 def _preview_inline_html(text: str) -> str:

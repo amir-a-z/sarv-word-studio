@@ -10,6 +10,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+from bisect import bisect_left, bisect_right
 from itertools import combinations
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -26,7 +27,10 @@ _PATH_ARG = r'(?:"([^"]+)"|\'([^\']+)\'|([^\s]+))'
 _INCLUDE = re.compile(r'^\.(?:include|inc|lib)\s+' + _PATH_ARG + r'(?:\s+(\S+))?$', re.I)
 _ASSIGNMENT = re.compile(r'\b([\w]+)\s*=\s*(\{[^{}]+\}|[^\s]+)')
 _REFERENCE = re.compile(r'\b([VI])\(\s*([^()\s,]+)(?:\s*,\s*([^()\s,]+))?\s*\)', re.I)
-_TRACE = re.compile(r'[vi]\([\w.+:$#-]+\)', re.I)
+_TRACE = re.compile(r'([vi])\(\s*([\w.+:$#-]+)(?:\s*,\s*([\w.+:$#-]+))?\s*\)', re.I)
+_MEASURE = re.compile(
+    r"\.(?:meas|measure)\s+tran\s+(\w+)\s+(min|max|avg|rms|pp|integ|find)\s+([vi]\([^()]+\))(.*)", re.I,
+)
 _MODEL = re.compile(r'^\.model\s+(\S+)\s+(\w+)', re.I)
 _FILE_ARGUMENT = re.compile(r'\b(?:file|filename|modelpath)\s*=|\bPWL\s*\(\s*["\']', re.I)
 _SAFE_MODELS = frozenset(
@@ -65,6 +69,22 @@ class TransientResult:
     time: tuple[float, ...]
     signals: dict[str, tuple[float, ...]]
     units: dict[str, str]
+    measurements: dict[str, float] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class FrequencyResult:
+    frequency: tuple[float, ...]
+    signals: dict[str, tuple[complex, ...]]
+    units: dict[str, str]
+
+
+@dataclass(frozen=True)
+class _Measurement:
+    name: str
+    operation: str
+    trace: str
+    limits: dict[str, float]
 
 
 def spice_tokens(line: str) -> list[str]:
@@ -443,9 +463,43 @@ def spice_number(token: str) -> float:
     return value
 
 
-def _simulation_input(source: SpiceSource) -> tuple[str, float, list[str]]:
+def _trace_name(raw: str) -> str:
+    match = _TRACE.fullmatch(raw.strip())
+    if not match or (match[3] and match[1].casefold() != "v"):
+        raise CircuitError(f"سیگنال «{raw}» باید به‌شکل v(out)، v(in,out) یا i(v1) باشد")
+    return re.sub(r"\s+", "", raw.casefold())
+
+
+def _trace_nodes(trace: str) -> tuple[str, ...]:
+    match = _TRACE.fullmatch(trace)
+    if match[1] == "i":
+        return (trace,)
+    return tuple(f"v({node_key(net)})" for net in match.groups()[1:] if net is not None)
+
+
+def _measurement(line: SpiceLine) -> _Measurement:
+    match = _MEASURE.fullmatch(line.text)
+    if not match:
+        raise CircuitError(f"خط {line.where} SPICE: قالب .meas tran پشتیبانی نمی‌شود")
+    name, op, trace, rest = match.groups()
+    op = op.lower()
+    supported = {"at"} if op == "find" else {"from", "to"}
+    try:
+        fields = _ASSIGNMENT.findall(rest)
+        limits = {key.lower(): spice_number(value) for key, value in fields}
+        if (_ASSIGNMENT.sub("", rest).strip() or len(limits) != len(fields)
+                or set(limits) - supported or (op == "find" and "at" not in limits)):
+            raise ValueError
+    except ValueError as exc:
+        raise CircuitError(f"خط {line.where} SPICE: حدود .meas معتبر نیست") from exc
+    return _Measurement(name, op, _trace_name(trace), limits)
+
+
+def _simulation_input(source: SpiceSource) -> tuple[str, str, float, list[str], list[_Measurement]]:
     lines: list[str] = []
-    tran = None
+    analysis = ""
+    stop = 0.0
+    measurements = []
     traces = list(source.traces)
     for line in source.lines:
         cmd = line.command
@@ -457,11 +511,14 @@ def _simulation_input(source: SpiceSource) -> tuple[str, float, list[str]]:
             continue
         if cmd == ".save":
             if not source.traces:
-                traces.extend(line.text.split()[1:])
+                traces.extend(spice_tokens(line.text)[1:])
+            continue
+        if cmd in {".meas", ".measure"}:
+            measurements.append(_measurement(line))
             continue
         if cmd == ".tran":
-            if tran is not None:
-                raise CircuitError("برای هر بلوک SPICE یک دستور .tran وارد کنید")
+            if analysis:
+                raise CircuitError("در هر بلوک SPICE یک دستور تحلیل .tran یا .ac وارد کنید")
             try:
                 fields = line.text.split()[1:]
                 if fields and fields[-1].casefold() == "uic":
@@ -475,7 +532,22 @@ def _simulation_input(source: SpiceSource) -> tuple[str, float, list[str]]:
                     raise ValueError
             except ValueError as exc:
                 raise CircuitError(f"خط {line.where} SPICE: .tran به گام و پایان معتبر نیاز دارد (حداکثر ۱۰۰٬۰۰۰ گام)") from exc
-            tran = stop
+            analysis = "tran"
+        elif cmd == ".ac":
+            if analysis:
+                raise CircuitError("در هر بلوک SPICE یک دستور تحلیل .tran یا .ac وارد کنید")
+            try:
+                sweep, count, start_raw, stop_raw = line.text.lower().split()[1:]
+                start, stop = map(spice_number, (start_raw, stop_raw))
+                n = int(count)
+                if sweep not in ("lin", "dec", "oct") or not 1 <= n <= 100_000 or not 0 < start <= stop:
+                    raise ValueError
+                span = 1 if sweep == "lin" else (math.log(stop) - math.log(start)) / math.log(10 if sweep == "dec" else 2)
+                if n * span > 100_000:
+                    raise ValueError
+            except ValueError as exc:
+                raise CircuitError(f"خط {line.where} SPICE: .ac به نوع، تعداد و بازهٔ فرکانس معتبر نیاز دارد") from exc
+            analysis = "ac"
         elif cmd == ".model":
             model = _MODEL.match(line.text)
             if model is None or model[2].casefold() not in _SAFE_MODELS:
@@ -486,7 +558,7 @@ def _simulation_input(source: SpiceSource) -> tuple[str, float, list[str]]:
             if remainder or not values or any(option.casefold() not in _SAFE_OPTIONS for option, _ in values):
                 raise CircuitError(f"خط {line.where} SPICE: گزینهٔ حل‌گر ngspice پشتیبانی نمی‌شود")
         elif cmd.startswith(".") and cmd not in {".param", ".func", ".ic", ".nodeset", ".global", ".subckt", ".ends", ".temp"}:
-            raise SecurityError(f"خط {line.where} SPICE: دستور {cmd} در تحلیل گذرا پشتیبانی نمی‌شود")
+            raise SecurityError(f"خط {line.where} SPICE: دستور {cmd} در تحلیل پشتیبانی نمی‌شود")
         elif not cmd.startswith(".") and cmd[0].upper() not in _DEVICE_PREFIXES:
             raise CircuitError(f"خط {line.where} SPICE: قطعهٔ {cmd} در تحلیل آنالوگ پشتیبانی نمی‌شود")
         fields = spice_tokens(line.text)
@@ -500,19 +572,59 @@ def _simulation_input(source: SpiceSource) -> tuple[str, float, list[str]]:
             lines.append(line.text)
         if len(lines) > _MAX_LINES:
             raise CircuitError("تعداد خطوط تحلیل SPICE بیش از حد مجاز است")
-    if tran is None:
-        raise CircuitError("برای تحلیل گذرا دستور .tran step stop لازم است")
+    if not analysis:
+        raise CircuitError("برای شبیه‌سازی SPICE دستور .tran یا .ac لازم است")
+    if measurements and (analysis != "tran" or len(measurements) > 32
+                         or len({m.name.casefold() for m in measurements}) != len(measurements)):
+        raise CircuitError("برای تحلیل گذرا حداکثر ۳۲ اندازه‌گیری با نام متمایز وارد کنید")
     traces = list(dict.fromkeys(t.casefold() for t in traces))
     if traces == ["all"]:
         traces = []
-    if len(traces) > 32 or any(_TRACE.fullmatch(t) is None for t in traces):
-        raise CircuitError("traces یا .save باید شامل حداکثر ۳۲ نام مانند v(out) و i(v1) باشد")
+    traces = list(dict.fromkeys(_trace_name(t) for t in traces))
+    if len(traces) > 32:
+        raise CircuitError("traces یا .save باید شامل حداکثر ۳۲ سیگنال باشد")
     if traces:
-        lines.append(".save " + " ".join(traces))
-    return "\n".join(("Sarv Studio transient", *lines, ".end", "")), tran, traces
+        required = dict.fromkeys(node for name in (*traces, *(m.trace for m in measurements))
+                                 for node in _trace_nodes(name) if node != "v(0)")
+        if required:
+            lines.append(".save " + " ".join(required))
+    return "\n".join(("Sarv Studio SPICE", *lines, ".end", "")), analysis, stop, traces, measurements
 
 
-def _read_transient(path: Path, stop: float, traces: list[str]) -> TransientResult:
+def _measure_values(times: list[float], values: list[float], spec: _Measurement) -> float:
+    def at(t):
+        i = bisect_right(times, t)
+        if i >= len(times) or times[i - 1] == t:
+            return values[i - 1]
+        fraction = (t - times[i - 1]) / (times[i] - times[i - 1])
+        return values[i - 1] + fraction * (values[i] - values[i - 1])
+
+    start = spec.limits.get("from", times[0])
+    stop = spec.limits.get("to", times[-1])
+    if spec.operation == "find":
+        time = spec.limits["at"]
+        if times[0] <= time <= times[-1]:
+            return at(time)
+    elif times[0] <= start < stop <= times[-1]:
+        begin, end = bisect_right(times, start), bisect_left(times, stop)
+        tx = [start, *times[begin:end], stop]
+        vx = [at(start), *values[begin:end], at(stop)]
+        if spec.operation == "min":
+            return min(vx)
+        if spec.operation == "max":
+            return max(vx)
+        if spec.operation == "pp":
+            return max(vx) - min(vx)
+        if spec.operation == "rms":
+            area = sum((b - a) * (u*u + u*v + v*v) / 3 for a, b, u, v in zip(tx, tx[1:], vx, vx[1:]))
+            return math.sqrt(area / (stop - start))
+        area = sum((b - a) * (u + v) / 2 for a, b, u, v in zip(tx, tx[1:], vx, vx[1:]))
+        return area if spec.operation == "integ" else area / (stop - start)
+    raise CircuitError(f"اندازه‌گیری «{spec.name}» خارج از بازهٔ زمانی تحلیل است")
+
+
+def _read_simulation(path: Path, analysis: str, stop: float, traces: list[str],
+                     measurements: list[_Measurement]) -> TransientResult | FrequencyResult:
     if path.stat().st_size > _MAX_RAW:
         raise CircuitError("حجم دادهٔ تحلیل گذرا بیش از حد مجاز است؛ گام را بزرگ‌تر یا traces را محدود کنید")
     parts = re.split(rb"(?m)^Binary:\r?\n", path.read_bytes(), maxsplit=1)
@@ -521,38 +633,55 @@ def _read_transient(path: Path, stop: float, traces: list[str]) -> TransientResu
         info = header.decode("ascii")
         nvars = int(re.search(r"(?m)^No\. Variables:\s+(\d+)", info)[1])
         npoints = int(re.search(r"(?m)^No\. Points:\s+(\d+)", info)[1])
-        variables = re.findall(r"(?m)^\s*(\d+)\s+(\S+)\s+(\S+)\s*$", info.partition("Variables:")[2])
-        if (not payload or "Flags: real" not in info or "Plotname: Transient Analysis" not in info
+        variables = re.findall(r"(?m)^[ \t]*(\d+)[ \t]+(\S+)[ \t]+(\S+)[^\r\n]*$",
+                               info.partition("Variables:")[2])
+        ac = analysis == "ac"
+        axis_name, label = ("frequency", "AC Analysis") if ac else ("time", "Transient Analysis")
+        flags = "complex" if ac else "real"
+        nfields = nvars * (2 if ac else 1)
+        if (not payload or f"Flags: {flags}" not in info or f"Plotname: {label}" not in info
                 or len(variables) != nvars or not 1 < nvars <= 512 or not 0 < npoints <= 150_000
-                or len(payload) != npoints * nvars * 8 or variables[0][1] != "time"):
+                or len(payload) != npoints * nfields * 8 or variables[0][1] != axis_name):
             raise ValueError
-        indices = {name.casefold(): i for i, name, _ in variables[1:]}
-        if traces and any(t not in indices for t in traces):
-            raise CircuitError("سیگنال در نتایج ngspice یافت نشد: " + ", ".join(t for t in traces if t not in indices))
-        selected = traces or list(indices)[:12]
-        times: list[float] = []
-        values: dict[str, list[float]] = {name: [] for name in selected}
-        for row in struct.iter_unpack(f"={nvars}d", payload):
+        indices = {name.casefold(): int(i) for i, name, _ in variables[1:]}
+        selected = traces or [name for name in indices if _TRACE.fullmatch(name)][:12] or list(indices)[:12]
+        requested = dict.fromkeys((*selected, *(spec.trace for spec in measurements)))
+        parts = {name: (name,) if name in indices else _trace_nodes(name) for name in requested}
+        missing = {part for nodes in parts.values() for part in nodes if part != "v(0)" and part not in indices}
+        if missing:
+            raise CircuitError("سیگنال در نتایج ngspice یافت نشد: " + ", ".join(sorted(missing)))
+        times = []
+        values = {name: [] for name in requested}
+        offsets = {name: tuple(indices.get(part) for part in nodes) for name, nodes in parts.items()}
+        read = (lambda row, i: complex(row[2 * i], row[2 * i + 1])) if ac else (lambda row, i: row[i])
+        for row in struct.iter_unpack(f"={nfields}d", payload):
             times.append(row[0])
-            for name in selected:
-                values[name].append(row[int(indices[name])])
-        if times[-1] < stop * (1 - 1e-8) or any(t < s for s, t in zip(times, times[1:])):
-            raise CircuitError("حل‌گر ngspice به انتهای زمان تحلیل نرسید")
-        if any(not math.isfinite(v) for series in (times, *values.values()) for v in series):
+            for name, idx in offsets.items():
+                value = read(row, idx[0]) if idx[0] is not None else 0.0
+                if len(idx) == 2 and idx[1] is not None:
+                    value -= read(row, idx[1])
+                values[name].append(value)
+        if ((not ac and times[-1] < stop * (1 - 1e-8)) or (ac and times[0] <= 0)
+                or any(t < s for s, t in zip(times, times[1:]))):
+            raise CircuitError("بازهٔ محور تحلیل ngspice ناقص یا نامعتبر است")
+        if any(not math.isfinite(abs(v)) for series in (times, *values.values()) for v in series):
             raise CircuitError("خروجی ngspice شامل مقدار نامتناهی یا نامعتبر است")
-        return TransientResult(tuple(times), {name: tuple(v) for name, v in values.items()},
-                               {name: {"voltage": "V", "current": "A"}.get(variables[int(indices[name])][2], "")
-                                for name in selected})
-    except (TypeError, ValueError, UnicodeError) as exc:
-        raise CircuitError("دادهٔ تحلیل گذرای ngspice ناقص یا نامعتبر است") from exc
+        units = {name: {"v": "V", "i": "A"}.get(name[0], "") for name in selected}
+        signals = {name: tuple(values[name]) for name in selected}
+        if ac:
+            return FrequencyResult(tuple(times), signals, units)
+        measured = {spec.name: _measure_values(times, values[spec.trace], spec) for spec in measurements}
+        return TransientResult(tuple(times), signals, units, measured)
+    except (TypeError, ValueError, UnicodeError, IndexError) as exc:
+        raise CircuitError("دادهٔ تحلیل ngspice ناقص یا نامعتبر است") from exc
 
 
-def simulate_spice(code: str, *, model_files: Mapping[str, str] | None = None) -> TransientResult:
-    """Run a bounded .tran analysis with the installed ngspice executable."""
-    netlist, stop, traces = _simulation_input(load_spice(code, model_files))
+def simulate_spice(code: str, *, model_files: Mapping[str, str] | None = None) -> TransientResult | FrequencyResult:
+    """Run one bounded transient or frequency analysis with ngspice."""
+    netlist, analysis, stop, traces, measurements = _simulation_input(load_spice(code, model_files))
     solver = shutil.which("ngspice") or shutil.which("ngspice_con")
     if solver is None:
-        raise CircuitError("برای تحلیل گذرای SPICE، ngspice باید در PATH نصب باشد")
+        raise CircuitError("برای تحلیل SPICE، ngspice باید در PATH نصب باشد")
     with tempfile.TemporaryDirectory(prefix="sarv_spice_") as folder:
         root = Path(folder)
         (root / "circuit.cir").write_text(netlist, encoding="utf-8")
@@ -562,7 +691,7 @@ def simulate_spice(code: str, *, model_files: Mapping[str, str] | None = None) -
             proc = subprocess.run([solver, "-b", "-n", "-r", "result.raw", "circuit.cir"],
                                   cwd=root, env=env, capture_output=True, timeout=20)
         except subprocess.TimeoutExpired as exc:
-            raise CircuitError("مهلت تحلیل گذرای ngspice به پایان رسید") from exc
+            raise CircuitError("مهلت تحلیل ngspice به پایان رسید") from exc
         except OSError as exc:
             raise CircuitError(f"اجرای ngspice ناموفق بود: {exc}") from exc
         result = root / "result.raw"
@@ -570,5 +699,5 @@ def simulate_spice(code: str, *, model_files: Mapping[str, str] | None = None) -
         failure = next((s.strip() for s in output.splitlines()
                         if re.search(r"\b(error|fatal|aborted|timestep too small)\b", s, re.I)), "")
         if proc.returncode or failure or not result.is_file():
-            raise CircuitError(f"تحلیل گذرای ngspice ناموفق بود: {failure[:240] or proc.returncode}")
-        return _read_transient(result, stop, traces)
+            raise CircuitError(f"تحلیل ngspice ناموفق بود: {failure[:240] or proc.returncode}")
+        return _read_simulation(result, analysis, stop, traces, measurements)

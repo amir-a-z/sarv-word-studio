@@ -14,7 +14,7 @@ b"\x89PNG..." چندخطی، _png_size بدون برش بایت، توابع گ�
  2) پیش‌پردازنده LaTeX (\frac, \sqrt, \pi, ضرب ضمنی، یونیکد) + قالب‌بندی متن
     فارسی (arabic-reshaper + python-bidi) + رندر ریاضی سبک با tspan
  3) بوم SVG (escape خودکار، فلش، halo، کادر برچسب، clip)
- 4) شطرنجی‌سازی SVG→PNG با DPI واقعی: PyMuPDF → resvg_py → cairosvg → rsvg-convert
+ 4) خروجی SVG و PNG با خط لولهٔ مشترک موتور مدار
  5) حل‌کننده ضدتداخل برچسب‌ها (دفع تکرارشونده) + برچسب درون‌منحنی
  6) رندرر 2بعدی PGFPlots: مجانب فرد/زوج/مرز دامنه، مقیاس مقاوم، log، پارامتری،
     مختصات/جدول، محورهای مرکزی، legend، خطوط مرجع
@@ -46,6 +46,7 @@ from __future__ import annotations
 import ast
 import builtins as _builtins
 import collections
+import csv
 import fractions
 import importlib
 import io
@@ -92,9 +93,6 @@ def _try_import(*names: str):
             continue
     return None
 
-pymupdf = _try_import("pymupdf", "fitz")
-resvg_py = _try_import("resvg_py")
-cairosvg = _try_import("cairosvg")
 _ar_shaper = _try_import("arabic_reshaper")
 _bidi_algo = _try_import("bidi.algorithm")
 _GET_DISPLAY: Optional[Callable[[str], str]] = getattr(_bidi_algo, "get_display", None)
@@ -622,12 +620,13 @@ class _Domain(Exception):
 
 
 class CompiledExpression:
-    __slots__ = ("source", "root", "_vars")
+    __slots__ = ("source", "root", "_vars", "_degrees")
 
-    def __init__(self, source: str, root: Any, used_vars: Tuple[str, ...]):
+    def __init__(self, source: str, root: Any, used_vars: Tuple[str, ...], degrees: bool):
         self.source = source
         self.root = root
         self._vars = used_vars
+        self._degrees = degrees
 
     @property
     def variables(self) -> Tuple[str, ...]:
@@ -711,7 +710,12 @@ class CompiledExpression:
                 raise EvalError(f"تعداد آرگومان نامجاز برای {node.name}: {len(node.args)}")
             args = [self._ev(a, env) for a in node.args]
             try:
-                return float(fn(*args))
+                if self._degrees and node.name in {"sin", "cos", "tan", "sec", "csc", "cot"}:
+                    args[0] = math.radians(args[0])
+                value = float(fn(*args))
+                if self._degrees and node.name in {"asin", "acos", "atan", "atan2"}:
+                    value = math.degrees(value)
+                return value
             except ZeroDivisionError:
                 raise _Domain() from None
             except ValueError:
@@ -727,16 +731,16 @@ class CompiledExpression:
         return self.evaluate(env)
 
 
-_COMPILE_CACHE: Dict[str, CompiledExpression] = {}
+_COMPILE_CACHE: Dict[Tuple[str, bool], CompiledExpression] = {}
 
 
-def compile_expression(src: str) -> CompiledExpression:
+def compile_expression(src: str, *, degrees: bool = False) -> CompiledExpression:
     """کامپایل یک‌باره عبارت (با cache)."""
-    key = str(src)
+    key = (str(src), degrees)
     hit = _COMPILE_CACHE.get(key)
     if hit is not None:
         return hit
-    norm = normalize_expression(key)
+    norm = normalize_expression(key[0])
     if not norm:
         raise EvalError("عبارت ریاضی خالی است")
     toks = _tokenize(norm)
@@ -761,7 +765,7 @@ def compile_expression(src: str) -> CompiledExpression:
                 walk(a)
 
     walk(root)
-    comp = CompiledExpression(key, root, tuple(used))
+    comp = CompiledExpression(key[0], root, tuple(used), degrees)
     if len(_COMPILE_CACHE) > 4096:
         _COMPILE_CACHE.clear()
     _COMPILE_CACHE[key] = comp
@@ -948,7 +952,7 @@ class SVG:
         bg: str = "#ffffff",
         font: str = "Tahoma, 'Segoe UI', Arial, sans-serif",
         *,
-        shape_rtl: bool = True,
+        shape_rtl: bool = False,
     ):
         self.w = float(width)
         self.h = float(height)
@@ -1090,54 +1094,13 @@ def _png_size(data: bytes) -> Tuple[int, int]:
 
 
 def svg_to_png(svg_str: str, dpi: int = 150) -> bytes:
-    """SVG را با DPI واقعی (zoom=dpi/72) به PNG تبدیل می‌کند + زنجیره fallback."""
-    zoom = float(dpi) / 72.0
-    errors: List[str] = []
+    return _render_plot_graphic(svg_str, dpi).png
 
-    if pymupdf is not None:
-        try:
-            doc = pymupdf.open(stream=svg_str.encode("utf-8"), filetype="svg")
-            try:
-                pix = doc[0].get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
-                data = pix.tobytes("png")
-            finally:
-                doc.close()
-            _png_size(data)
-            return data
-        except Exception as exc:
-            errors.append(f"pymupdf: {exc}")
 
-    if resvg_py is not None:
-        try:
-            data = resvg_py.svg_to_bytes(svg_string=svg_str, zoom=zoom)
-            _png_size(data)
-            return data
-        except Exception as exc:
-            errors.append(f"resvg_py: {exc}")
+def _render_plot_graphic(svg: str, dpi: int):
+    from engine_circuit import _vector_result
 
-    if cairosvg is not None:
-        try:
-            data = cairosvg.svg2png(bytestring=svg_str.encode("utf-8"), scale=zoom)
-            _png_size(data)
-            return data
-        except Exception as exc:
-            errors.append(f"cairosvg: {exc}")
-
-    try:
-        proc = subprocess.run(
-            ["rsvg-convert", "-z", f"{zoom:.3f}", "-f", "png"],
-            input=svg_str.encode("utf-8"),
-            capture_output=True,
-            timeout=60,
-        )
-        if proc.returncode == 0 and proc.stdout:
-            _png_size(proc.stdout)
-            return proc.stdout
-        errors.append(f"rsvg-convert: {proc.stderr.decode('utf-8', 'replace')[:180]}")
-    except Exception as exc:
-        errors.append(f"rsvg-convert: {exc}")
-
-    raise RasterizationError("هیچ backend شطرنجی‌سازی در دسترس نیست: " + " | ".join(errors))
+    return _vector_result(svg, dpi, "plot")
 
 
 def _svg_to_png_bytes(svg_str: str, dpi: int = 150) -> bytes:   # سازگاری عقب‌رو
@@ -1263,6 +1226,7 @@ class Series2D:
     domain: Optional[Tuple[float, float]] = None
     samples: Optional[int] = None
     variable: str = "x"
+    degrees: Optional[bool] = None
 
 
 @dataclass
@@ -1280,6 +1244,8 @@ class AxisOpts:
     frame: bool = True
     axis_middle: bool = False
     y_log: bool = False
+    x_log: bool = False
+    degrees: bool = False
     legend_pos: str = "north east"
     inline_labels: bool = False
     restrict_y: Optional[Tuple[float, float]] = None
@@ -1342,6 +1308,10 @@ def _parse_axis_options(opts_raw: str, ax: AxisOpts) -> None:
             setattr(ax, key, uv)
         elif key == "ymode":
             ax.y_log = uv.lower() == "log"
+        elif key == "xmode":
+            ax.x_log = uv.lower() == "log"
+        elif key in ("trig format", "trig format plots") and uv.lower() in ("deg", "rad"):
+            ax.degrees = uv.lower() == "deg"
         elif key == "grid":
             ax.grid = uv.lower() != "none"
         elif key in ("axis lines", "axislines", "spines"):
@@ -1406,6 +1376,8 @@ def _parse_series_opts(raw: str, s: Series2D) -> None:
                     s.samples = int(clamp(vv, 8, 4000))
             elif k == "variable":
                 s.variable = v or "x"
+            elif k in ("trig format", "trig format plots") and v in ("deg", "rad"):
+                s.degrees = v == "deg"
             elif k == "label":
                 s.label = v
             elif k == "dash pattern":
@@ -1464,13 +1436,62 @@ def _extract_balanced_braces_in_chunk(chunk: str) -> Optional[str]:
         return None
 
 
+def _pgf_table(src: str, options: str) -> List[Tuple[float, float]]:
+    opts = {key.strip().lower(): value.strip().strip("{}")
+            for option in _split_top(options) for key, sep, value in [option.partition("=")] if sep}
+    if "x expr" in opts or "y expr" in opts:
+        raise EvalError("عبارت محاسباتی ستون جدول پشتیبانی نمی‌شود")
+    separators = {"comma": ",", "semicolon": ";", "tab": "\t", "space": None}
+    separator = opts.get("col sep", "space")
+    if separator not in separators:
+        raise EvalError(f"جداکنندهٔ جدول «{separator}» پشتیبانی نمی‌شود")
+    sep = separators[separator]
+    lines = src.split(r"\\") if opts.get("row sep") == r"\\" else src.splitlines()
+    rows = [next(csv.reader([line], delimiter=sep, skipinitialspace=True)) if sep else line.split()
+            for line in lines if line.strip()]
+    if not rows:
+        raise EvalError("جدول فاقد داده است")
+    header_mode = opts.get("header", "has colnames").lower()
+
+    def numeric(value: str) -> bool:
+        try:
+            float(value)
+        except ValueError:
+            return False
+        return True
+
+    has_header = header_mode != "false" and not all(numeric(value) for value in rows[0])
+    header = [cell.strip() for cell in rows.pop(0)] if has_header else []
+
+    def column(key: str, default: int) -> int:
+        if key in opts:
+            if opts[key] not in header:
+                raise EvalError(f"ستون «{opts[key]}» در جدول تعریف نشده است")
+            return header.index(opts[key])
+        index = int(opts.get(key + " index", default))
+        if index < 0:
+            raise EvalError("شمارهٔ ستون جدول باید نامنفی باشد")
+        return index
+
+    x, y = column("x", 0), column("y", 1)
+    points = []
+    for row in rows:
+        if len(row) <= max(x, y):
+            raise EvalError("تعداد ستون‌های یکی از سطرهای جدول کافی نیست")
+        points.append((float(row[x]), float(row[y])))
+    if not points:
+        raise EvalError("جدول فاقد داده است")
+    return points
+
+
 def parse_pgfplots(code: str) -> Tuple[AxisOpts, List[Series2D]]:
-    ax = AxisOpts()
     series: List[Series2D] = []
     clean_code = _strip_tex_line_comments(code)
+    ax = AxisOpts(degrees=bool(re.search(r"\\addplot\b", clean_code)))
     m_axis = re.search(r"\\begin\{axis\}\s*(\[[^\]]*\])?", clean_code, re.IGNORECASE)
     body = clean_code
     if m_axis:
+        ax.degrees = True
         if m_axis.group(1):
             _parse_axis_options(m_axis.group(1)[1:-1], ax)
         end = clean_code.find(r"\end{axis}", m_axis.end())
@@ -1481,87 +1502,62 @@ def parse_pgfplots(code: str) -> Tuple[AxisOpts, List[Series2D]]:
             _parse_axis_options(m_opt.group(1), ax)
             body = clean_code[m_opt.end():]
 
-    legends: List[str] = []
-    for ml in _LEGEND_RE.finditer(body):
-        try:
-            leg_txt, _ = _match_brace(body, ml.end() - 1)
-            legends.append(leg_txt.strip())
-        except EvalError:
-            pass
-
     matches = list(_ADDPLOT_RE.finditer(body))
     if not matches:
         inner = _extract_balanced_braces_in_chunk(body) or body.strip().rstrip(";")
         if inner:
             s = Series2D(kind="func")
-            try:
-                s.expr = compile_expression(inner)
-                series.append(s)
-            except EvalError:
-                pass
+            s.expr = compile_expression(inner, degrees=ax.degrees)
+            series.append(s)
         return ax, series
-
     for idx, m in enumerate(matches):
         opts_raw = m.group(1)[1:-1] if m.group(1) else ""
         chunk = body[m.end(): matches[idx + 1].start() if idx + 1 < len(matches) else len(body)]
-        chunk = re.split(r"\\addlegendentry|\\addplot", chunk)[0]
         s = Series2D(kind="func")
         _parse_series_opts(opts_raw, s)
+        legend = _LEGEND_RE.search(chunk)
+        if legend:
+            if s.label is None:
+                s.label = _match_brace(chunk, legend.end() - 1)[0].strip()
+            chunk = chunk[:legend.start()]
 
         m_coord = re.search(r"coordinates\s*\{", chunk, re.I)
-        m_table = re.search(r"table\s*(?:\[[^\]]*\])?\s*\{", chunk, re.I)
+        m_table = re.search(r"table\s*(?:\[([^\]]*)\])?\s*\{", chunk, re.I)
         m_par = _match_parametric(chunk)
-
-        if m_coord:
-            try:
+        degrees = ax.degrees if s.degrees is None else s.degrees
+        try:
+            if m_coord:
                 src, _ = _match_brace(chunk, m_coord.end() - 1)
-                pts = [(float(a), float(b)) for a, b in _COORD_RE.findall(src)]
-                if pts:
-                    s.kind = "points"
-                    s.points = pts
-                    series.append(s)
-            except (EvalError, ValueError):
-                pass
-            continue
-
-        if m_table:
-            try:
+                s.kind = "points"
+                s.points = [(float(a), float(b)) for a, b in _COORD_RE.findall(src)]
+                if not s.points or _COORD_RE.sub("", src).strip():
+                    raise EvalError("مختصات سری معتبر نیست")
+            elif m_table:
                 tbl, _ = _match_brace(chunk, m_table.end() - 1)
-                pts = []
-                for line in tbl.strip().splitlines():
-                    nums = re.findall(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?", line)
-                    if len(nums) >= 2:
-                        pts.append((float(nums[0]), float(nums[1])))
-                if pts:
-                    s.kind = "points"
-                    s.points = pts
-                    series.append(s)
-            except (EvalError, ValueError):
-                pass
-            continue
-
-        if m_par:
-            try:
-                s.expr = compile_expression(m_par[0])
-                s.expr_y = compile_expression(m_par[1])
+                s.kind = "points"
+                s.points = _pgf_table(tbl, m_table[1] or "")
+            elif m_par:
+                s.expr = compile_expression(m_par[0], degrees=degrees)
+                s.expr_y = compile_expression(m_par[1], degrees=degrees)
                 s.kind = "param"
                 s.variable = s.variable if s.variable != "x" else "t"
-                series.append(s)
-            except EvalError:
-                continue
-            continue
+            else:
+                expr_str = _extract_balanced_braces_in_chunk(chunk)
+                if not expr_str:
+                    raise EvalError("عبارت، جدول یا مختصات سری موجود نیست")
+                s.expr = compile_expression(expr_str, degrees=degrees)
+                if set(s.expr.variables) - {s.variable}:
+                    raise EvalError("عبارت سری متغیر تعریف‌نشده دارد")
+        except (EvalError, ValueError) as exc:
+            raise RenderError(f"سری {idx + 1} نمودار: {exc}") from exc
+        series.append(s)
 
-        expr_str = _extract_balanced_braces_in_chunk(chunk)
-        if expr_str:
-            try:
-                s.expr = compile_expression(expr_str)
-                series.append(s)
-            except EvalError:
-                continue
-
-    for i, s in enumerate(series):
-        if s.label is None and i < len(legends):
-            s.label = legends[i]
+    legend_list = re.search(r"\\legend\s*\{", body)
+    if legend_list:
+        labels = _split_top(_match_brace(body, legend_list.end() - 1)[0])
+        for s, label in zip(series, labels):
+            if s.label is None:
+                s.label = label.strip("{}")
     return ax, series
 
 
@@ -1744,12 +1740,33 @@ def _draw_mark(svg: SVG, kind: str, px: float, py: float, color: str, r: float =
 # ----------------------------------------------------------------------------
 # رندرر نمودار 2بعدی
 # ----------------------------------------------------------------------------
+def _log_bounds(lo: Optional[float], hi: Optional[float], values: Sequence[float], axis: str):
+    logs = [math.log10(value) for value in values if math.isfinite(value) and value > 0]
+    if not logs or (lo is not None and lo <= 0) or (hi is not None and hi <= 0):
+        raise RenderError(f"محور لگاریتمی {axis} به داده و حدود مثبت نیاز دارد")
+    default_lo, default_hi, _ = robust_range(logs, 0.06, clip_outliers=False)
+    lo_log = default_lo if lo is None else math.log10(lo)
+    hi_log = default_hi if hi is None else math.log10(hi)
+    lo_log, hi_log = max(-323.0, lo_log), min(308.0, hi_log)
+    if hi_log <= lo_log:
+        raise RenderError(f"بازهٔ محور {axis} صعودی نیست")
+    return lo_log, hi_log
+
+
+def _log_ticks(lo: float, hi: float) -> List[float]:
+    first, last = math.ceil(lo - 1e-10), math.floor(hi + 1e-10)
+    if first > last:
+        return [10.0 ** (lo + (hi - lo) * i / 3) for i in range(4)]
+    return [10.0 ** k for k in range(first, last + 1, max(1, math.ceil((last - first) / 8)))]
+
+
 def build_plot2d_svg(code: str, width: int = 760, height: int = 500) -> SVG:
     ax, series = parse_pgfplots(code)
     if not series:
         raise RenderError("هیچ دستور \\addplot معتبری در کد 2بعدی یافت نشد")
 
     # --- محدوده x ---
+    original_x_min, original_x_max = ax.x_min, ax.x_max
     xs_data: List[float] = []
     for s in series:
         if s.kind == "points":
@@ -1762,8 +1779,7 @@ def build_plot2d_svg(code: str, width: int = 760, height: int = 500) -> SVG:
         lo, hi = robust_range(xs_data, 0.05, clip_outliers=False)[:2] if xs_data else ax.domain
         ax.x_min = lo if ax.x_min is None else ax.x_min
         ax.x_max = hi if ax.x_max is None else ax.x_max
-    if ax.x_max <= ax.x_min:
-        ax.x_min, ax.x_max = ax.x_min - 1.0, ax.x_max + 1.0
+    linear_x_bounds = ax.x_min, ax.x_max
 
     # --- نمونه‌برداری اولیه ---
     raw_series: List[List[Tuple[float, float]]] = []
@@ -1781,31 +1797,40 @@ def build_plot2d_svg(code: str, width: int = 760, height: int = 500) -> SVG:
         else:
             raw_series.append(list(s.points))
 
-    ys_all = [y for pts in raw_series for _, y in pts if math.isfinite(y)]
+    if ax.x_log:
+        ix0, ix1 = _log_bounds(
+            original_x_min, original_x_max, [x for pts in raw_series for x, _ in pts], "X",
+        )
+        ax.x_min, ax.x_max = 10.0 ** ix0, 10.0 ** ix1
+    else:
+        ix0, ix1 = linear_x_bounds
+        if not math.isfinite(ix1 - ix0) or ix1 <= ix0:
+            raise RenderError("بازهٔ محور X صعودی نیست")
+
+    for i, points in enumerate(raw_series, 1):
+        if not any(math.isfinite(x) and math.isfinite(y)
+                   and (not ax.x_log or x > 0) and (not ax.y_log or y > 0) for x, y in points):
+            raise RenderError(f"سری {i} در بازهٔ نمودار دادهٔ معتبر ندارد")
+
+    ys_all = [y for pts in raw_series for x, y in pts
+              if math.isfinite(y) and (not ax.x_log or x > 0)]
     if ax.restrict_y:
         ys_all = [y for y in ys_all if ax.restrict_y[0] <= y <= ax.restrict_y[1]] or ys_all
 
     # --- بازه y (در فضای لگاریتمی برای ymode=log) ---
     if ax.y_log:
-        pos = [y for y in ys_all if y > 0]
-        if not pos:
-            ax.y_log = False
-        else:
-            log_lo, log_hi, _ = robust_range([math.log10(y) for y in pos],
-                                             pad_frac=0.06, clip_outliers=True)
-            if ax.y_min is None or ax.y_min <= 0:
-                ax.y_min = 10.0 ** log_lo
-            if ax.y_max is None or ax.y_max <= 0:
-                ax.y_max = 10.0 ** log_hi
-    if not ax.y_log:
+        iy0, iy1 = _log_bounds(ax.y_min, ax.y_max, ys_all, "Y")
+        ax.y_min, ax.y_max = 10.0 ** iy0, 10.0 ** iy1
+    else:
         if ax.y_min is None or ax.y_max is None:
             lo, hi, clipped = robust_range(ys_all)
             ax.y_min = lo if ax.y_min is None else ax.y_min
             ax.y_max = hi if ax.y_max is None else ax.y_max
             if clipped:
                 logger.info("بازه y به‌دلیل مجانب/دورافتاده برش صدکی شد")
-    if ax.y_max <= ax.y_min:
-        ax.y_min, ax.y_max = ax.y_min - 1.0, ax.y_max + 1.0
+        iy0, iy1 = ax.y_min, ax.y_max
+        if not math.isfinite(iy1 - iy0) or iy1 <= iy0:
+            raise RenderError("بازهٔ محور Y صعودی نیست")
 
     # --- نگاشت مختصات ---
     margin_l = 74.0 if ax.ylabel and not ax.axis_middle else 60.0
@@ -1816,16 +1841,12 @@ def build_plot2d_svg(code: str, width: int = 760, height: int = 500) -> SVG:
     ph = max(height - margin_t - margin_b, 60.0)
 
     y_to_internal = (lambda v: math.log10(v) if v > 0 else math.nan) if ax.y_log else (lambda v: v)
-    iy0, iy1 = y_to_internal(ax.y_min), y_to_internal(ax.y_max)
-    if not (math.isfinite(iy0) and math.isfinite(iy1)) or iy1 <= iy0:
-        ax.y_log = False
-        y_to_internal = lambda v: v
-        iy0, iy1 = ax.y_min, ax.y_max
-        if iy1 <= iy0:
-            iy0, iy1 = iy0 - 1.0, iy1 + 1.0
-
     def sx(x: float) -> float:
-        return margin_l + (x - ax.x_min) / (ax.x_max - ax.x_min) * pw
+        if ax.x_log:
+            if x <= 0:
+                return math.nan
+            x = math.log10(x)
+        return margin_l + (x - ix0) / (ix1 - ix0) * pw
 
     def sy(y: float) -> float:
         iv = y_to_internal(y)
@@ -1834,11 +1855,11 @@ def build_plot2d_svg(code: str, width: int = 760, height: int = 500) -> SVG:
         return margin_t + (1.0 - (iv - iy0) / (iy1 - iy0)) * ph
 
     svg = SVG(width, height)
-    xt, xstep = nice_ticks(ax.x_min, ax.x_max, max(4, int(pw / 90)))
+    xt, xstep = (_log_ticks(ix0, ix1), 0.0) if ax.x_log else nice_ticks(
+        ax.x_min, ax.x_max, max(4, int(pw / 90)),
+    )
     if ax.y_log:
-        yt = [10.0 ** k for k in range(int(math.floor(iy0)), int(math.ceil(iy1)) + 1)][:30]
-        yt = [v for v in yt if iy0 - 1e-9 <= math.log10(v) <= iy1 + 1e-9]
-        ystep = 1.0
+        yt, ystep = _log_ticks(iy0, iy1), 0.0
     else:
         yt, ystep = nice_ticks(ax.y_min, ax.y_max, max(4, int(ph / 60)))
 
@@ -1900,7 +1921,7 @@ def build_plot2d_svg(code: str, width: int = 760, height: int = 500) -> SVG:
         if s.only_marks:
             px_pts: List[Tuple[float, float]] = []
             for x, y in pts:
-                if math.isfinite(x) and math.isfinite(y):
+                if math.isfinite(x) and (not ax.x_log or x > 0) and math.isfinite(y):
                     py = sy(y)
                     if math.isfinite(py):
                         px = sx(x)
@@ -1922,7 +1943,7 @@ def build_plot2d_svg(code: str, width: int = 760, height: int = 500) -> SVG:
                 prev_out = None
                 prev_x = None
                 continue
-            if ax.y_log and y <= 0:
+            if (ax.x_log and x <= 0) or (ax.y_log and y <= 0):
                 pen = False
                 prev_out = None
                 prev_x = None
@@ -1956,13 +1977,15 @@ def build_plot2d_svg(code: str, width: int = 760, height: int = 500) -> SVG:
             if margin_l <= px <= margin_l + pw and margin_t <= py <= margin_t + ph:
                 px_pts_vis.append((px, py))
 
-        if cmds:
+        if len(cmds) == 1 and px_pts_vis:
+            _draw_mark(svg, s.mark or "*", *px_pts_vis[0], color, r=3.0)
+        elif cmds:
             svg.path(" ".join(cmds), stroke=color, sw=s.line_width, dash=s.dash)
         if s.mark:
             step_m = max(1, len(pts) // 60)
             for j in range(0, len(pts), step_m):
                 x, y = pts[j]
-                if math.isfinite(y):
+                if math.isfinite(y) and math.isfinite(x) and (not ax.x_log or x > 0):
                     py = sy(y)
                     if math.isfinite(py) and margin_t - 5 <= py <= margin_t + ph + 5:
                         _draw_mark(svg, s.mark, sx(x), py, color, r=3.0)
@@ -1987,7 +2010,8 @@ def build_plot2d_svg(code: str, width: int = 760, height: int = 500) -> SVG:
             continue
         px = sx(v)
         svg.line(px, x_tick_y, px, x_tick_y + 5, stroke="#0f172a", sw=1.2)
-        svg.text(px, x_tick_y + 18, fmt_num(v, xstep), size=10.5, anchor="middle",
+        svg.text(px, x_tick_y + 18, f"{v:.4g}" if ax.x_log else fmt_num(v, xstep),
+                 size=10.5, anchor="middle",
                  fill="#334155", halo=2.0)
 
     for v in yt:
@@ -1997,7 +2021,7 @@ def build_plot2d_svg(code: str, width: int = 760, height: int = 500) -> SVG:
         if not math.isfinite(py) or not (margin_t - 0.5 <= py <= margin_t + ph + 0.5):
             continue
         svg.line(y_tick_x - 5, py, y_tick_x, py, stroke="#0f172a", sw=1.2)
-        lbl = f"10^{{{int(round(math.log10(v)))}}}" if ax.y_log else fmt_num(v, ystep)
+        lbl = f"{v:.4g}" if ax.y_log else fmt_num(v, ystep)
         svg.text(y_tick_x - 8, py + 4, lbl, size=10.5, anchor="end",
                  fill="#334155", halo=2.0, math_fmt=ax.y_log)
 
@@ -2099,14 +2123,21 @@ def build_polar_svg(code: str, width: int = 680, height: int = 640) -> SVG:
     """رندر منحنی قطبی (plot-polar): دوره خودکار، شعاع منفی، شبکه دایره‌ای."""
     clean = _strip_tex_line_comments(code).strip()
     title = ""
-    t_max_override: Optional[float] = None
+    t_min, t_max_override = 0.0, None
     curves: List[Tuple[CompiledExpression, str, Optional[str], Optional[str]]] = []
 
     if clean.startswith("{") and '"curves"' in clean:
         spec = json.loads(clean)
         title = str(spec.get("title", ""))
-        if "theta_max" in spec:
-            t_max_override = _opt_value_num(str(spec["theta_max"]))
+        if "domain" in spec:
+            a, b = spec["domain"]
+            t_min, t_max_override = _opt_value_num(str(a)), _opt_value_num(str(b))
+        else:
+            t_min = _opt_value_num(str(spec.get("theta_min", 0)))
+            if "theta_max" in spec:
+                t_max_override = _opt_value_num(str(spec["theta_max"]))
+        if ("domain" in spec or "theta_max" in spec) and t_max_override is None:
+            raise RenderError("پایان بازهٔ زاویه معتبر نیست")
         for item in spec.get("curves", []):
             if isinstance(item, str):
                 curves.append((compile_expression(item),
@@ -2124,10 +2155,16 @@ def build_polar_svg(code: str, width: int = 680, height: int = 640) -> SVG:
             if m_t:
                 title = m_t.group(1).strip().strip("{}")
                 continue
-            m_dom = re.match(r"^(?:domain|theta_max)\s*[:=]\s*(.+)$", s, re.I)
+            m_dom = re.match(r"^(domain|theta_max)\s*[:=]\s*(.+)$", s, re.I)
             if m_dom:
-                val = m_dom.group(1).split(":")[-1].strip()
-                t_max_override = _opt_value_num(val)
+                a, sep, b = m_dom[2].partition(":")
+                if sep and m_dom[1].lower() == "domain":
+                    t_min = _opt_value_num(a)
+                    t_max_override = _opt_value_num(b)
+                else:
+                    t_max_override = _opt_value_num(m_dom[2])
+                if t_max_override is None:
+                    raise RenderError("پایان بازهٔ زاویه معتبر نیست")
                 continue
             s = re.sub(r"^\\addplot\s*(?:\[[^\]]*\])?\s*", "", s)
             lbl = _EXPR_PREFIX_RE.sub("", s, count=1).strip()
@@ -2135,16 +2172,20 @@ def build_polar_svg(code: str, width: int = 680, height: int = 640) -> SVG:
 
     if not curves:
         raise RenderError("هیچ معادله قطبی معتبری در بلوک plot-polar یافت نشد")
+    if t_min is None or not math.isfinite(t_min):
+        raise RenderError("آغاز بازهٔ زاویه معتبر نیست")
 
     sampled: List[Tuple[List[Tuple[float, float]], str, str, Optional[str]]] = []
     max_r = 0.0
     for idx, (ex, lbl, col, dash) in enumerate(curves):
         var = "theta" if "theta" in ex.variables else (ex.variables[0] if ex.variables else "theta")
-        period = t_max_override if (t_max_override and t_max_override > 0) else detect_polar_period(ex, var)
-        n_pts = int(clamp(round(period / (2.0 * math.pi) * 360), 360, 4000))
+        span = detect_polar_period(ex, var) if t_max_override is None else t_max_override - t_min
+        if not math.isfinite(span) or span <= 0:
+            raise RenderError("بازهٔ زاویه باید صعودی و متناهی باشد")
+        n_pts = int(clamp(span / (2.0 * math.pi) * 360, 360, 4000))
         pts: List[Tuple[float, float]] = []
         for k in range(n_pts + 1):
-            th = period * k / n_pts
+            th = t_min + span * (k / n_pts)
             rv = ex.evaluate({var: th}, nan_on_error=True)
             if math.isfinite(rv):
                 # شعاع منفی به‌طور طبیعی روی جهت θ+π تصویر می‌شود
@@ -2233,8 +2274,8 @@ def build_multi_panel_svg(code: str, width: int = 760, height: int = 0) -> SVG:
     ylabel = str(spec.get("ylabel", ""))
     dom = spec.get("domain", [0.0, 10.0])
     x_min, x_max = float(dom[0]), float(dom[1])
-    if x_max <= x_min:
-        x_min, x_max = x_min - 1.0, x_max + 1.0
+    if not math.isfinite(x_max - x_min) or x_max <= x_min:
+        raise RenderError("بازهٔ محور X در plot-multi باید صعودی باشد")
     vlines = [float(v) for v in (spec.get("vlines") or [])]
     n_p = len(panels)
     panel_h = float(spec.get("panel_height", 130))
@@ -2242,7 +2283,12 @@ def build_multi_panel_svg(code: str, width: int = 760, height: int = 0) -> SVG:
     margin_l, margin_r = 68.0, 24.0
     margin_t = 48.0 if title else 20.0
     margin_b = 50.0
-    total_h = height if height > 0 else int(margin_t + margin_b + n_p * panel_h + (n_p - 1) * gap)
+    padding = margin_t + margin_b + (n_p - 1) * gap
+    if not math.isfinite(panel_h) or panel_h <= 0:
+        raise RenderError("ارتفاع پنل باید مثبت باشد")
+    if height > 0:
+        panel_h = max(50.0, (height - padding) / n_p)
+    total_h = math.ceil(padding + n_p * panel_h)
     pw = max(width - margin_l - margin_r, 60.0)
     svg = SVG(width, total_h)
 
@@ -2259,7 +2305,9 @@ def build_multi_panel_svg(code: str, width: int = 760, height: int = 0) -> SVG:
         elif "expr" in pspec:
             ex = compile_expression(str(pspec["expr"]))
             var = ex.variables[0] if ex.variables else "x"
-            pts = _sample_func(ex, var, x_min, x_max, int(pspec.get("samples", 240)))
+            pts = _sample_func(ex, var, x_min, x_max, int(clamp(int(pspec.get("samples", 240)), 2, 4000)))
+        if not pts:
+            raise RenderError(f"پنل {p_idx + 1} فاقد داده یا عبارت است")
         ys = [y for _, y in pts if math.isfinite(y)]
         y_lo = float(pspec["ymin"]) if "ymin" in pspec else (min(ys) if ys else 0.0)
         if "ymax" in pspec:
@@ -2289,10 +2337,12 @@ def build_multi_panel_svg(code: str, width: int = 760, height: int = 0) -> SVG:
             if not (math.isfinite(xv) and math.isfinite(yv)):
                 pen = False
                 continue
-            cmds.append(f"{'M' if not pen else 'L'} {sx(xv):.2f} {clamp(sy(yv), top, top + panel_h):.2f}")
+            cmds.append(f"{'M' if not pen else 'L'} {sx(xv):.2f} {sy(yv):.2f}")
             pen = True
         if cmds:
+            svg.clip_begin(f"panel{p_idx}", margin_l, top, pw, panel_h)
             svg.path(" ".join(cmds), stroke=col, sw=2.1)
+            svg.clip_end()
 
         if "peak" in pspec:
             pk = float(pspec["peak"])
@@ -2338,6 +2388,8 @@ def build_oblique_svg(code: str, width: int = 680, height: int = 600) -> SVG:
     """
     spec = json.loads(code.strip())
     angle = math.radians(float(spec.get("angle_deg", 60.0)))
+    if not math.isfinite(angle) or abs(math.sin(angle)) < 1e-8:
+        raise RenderError("زاویهٔ محورهای مایل باید دو جهت مستقل ایجاد کند")
     e1 = (1.0, 0.0)
     e2 = (math.cos(angle), math.sin(angle))
     gr = spec.get("grid_range", [-2, 2])
@@ -2352,7 +2404,10 @@ def build_oblique_svg(code: str, width: int = 680, height: int = 600) -> SVG:
         return (u * e1[0] + v * e2[0], u * e1[1] + v * e2[1])
 
     pts_spec = spec.get("points") or []
+    polygons = [[(float(u), float(v)) for u, v in polygon] for polygon in spec.get("polygons", [])]
     all_xy = [uv_to_xy(u, v) for u in (g0, g1) for v in (g0, g1)]
+    all_xy.extend(uv_to_xy(u, v) for polygon in polygons for u, v in polygon)
+    all_xy.extend(uv_to_xy(u, v) for u, v in ((g0 - 0.3, 0), (g1 + 0.4, 0), (0, g0 - 0.3), (0, g1 + 0.4)))
     for pt in pts_spec:
         all_xy.append(uv_to_xy(float(pt["u"]), float(pt["v"])))
 
@@ -2388,8 +2443,8 @@ def build_oblique_svg(code: str, width: int = 680, height: int = 600) -> SVG:
     svg.text(b2[0] + 8, b2[1] - 6, ylabel, size=12.0, weight="bold",
              fill="#0f172a", math_fmt=True)
 
-    for poly in (spec.get("polygons") or []):
-        ppts = [to_px(float(p[0]), float(p[1])) for p in poly]
+    for poly in polygons:
+        ppts = [to_px(u, v) for u, v in poly]
         svg.poly(ppts, fill="none", stroke="#0072b2", sw=1.8)
 
     boxes: List[_LabelBox] = []
@@ -2436,11 +2491,10 @@ class Surface3D:
     alpha: float = 0.92
 
 
-_ADDPLOT3_RE = re.compile(r"\\addplot3\s*(\[[^\]]*\])?", re.IGNORECASE)
+_ADDPLOT3_RE = re.compile(r"\\addplot3\s*\+?\s*(\[[^\]]*\])?", re.IGNORECASE)
 
 
-def parse_3d(code: str, force_implicit: bool = False) -> Surface3D:
-    surf = Surface3D()
+def _parse_3d_series(code: str, force_implicit: bool) -> List[Surface3D]:
     clean = _strip_tex_line_comments(code).strip()
 
     # آپشن‌های \begin{axis}[...] + حذف \end{axis}
@@ -2452,17 +2506,28 @@ def parse_3d(code: str, force_implicit: bool = False) -> Surface3D:
         end = clean.find(r"\end{axis}", m_ax.end())
         clean = clean[m_ax.end(): end if end != -1 else len(clean)].strip()
 
-    m = _ADDPLOT3_RE.search(clean)
-    chunk = clean
-    if m:
-        if m.group(1):
-            opt_chunks.append(m.group(1)[1:-1])
-        chunk = clean[m.end():]
-    else:
-        m_hdr = re.match(r"^\s*\[([^\]]*)\](.*)", clean, re.S)
-        if m_hdr:
-            opt_chunks.append(m_hdr.group(1))
-            chunk = m_hdr.group(2).strip()
+    matches = list(_ADDPLOT3_RE.finditer(clean))
+    if matches:
+        return [
+            _parse_3d_surface(
+                clean[match.end():matches[i + 1].start() if i + 1 < len(matches) else len(clean)],
+                opt_chunks + ([match[1][1:-1]] if match[1] else []), force_implicit, degrees=True,
+            )
+            for i, match in enumerate(matches)
+        ]
+    m_hdr = re.match(r"^\s*\[([^\]]*)\](.*)", clean, re.S)
+    if m_hdr:
+        opt_chunks.append(m_hdr.group(1))
+        clean = m_hdr.group(2).strip()
+    return [_parse_3d_surface(clean, opt_chunks, force_implicit, degrees=bool(m_ax))]
+
+
+def parse_3d(code: str, force_implicit: bool = False) -> Surface3D:
+    return _parse_3d_series(code, force_implicit)[0]
+
+
+def _parse_3d_surface(chunk: str, opt_chunks: List[str], force_implicit: bool, degrees: bool) -> Surface3D:
+    surf = Surface3D()
 
     for opt_str in opt_chunks:
         for part in _split_top(opt_str):
@@ -2494,6 +2559,8 @@ def parse_3d(code: str, force_implicit: bool = False) -> Surface3D:
                     surf.samples = int(clamp(vv, 8, 96))
             elif k == "title":
                 surf.title = v
+            elif k in ("trig format", "trig format plots") and v.lower() in ("deg", "rad"):
+                degrees = v.lower() == "deg"
             elif k in ("colormap", "cmap"):
                 surf.colormap_name = v
             elif k in ("equal aspect", "axis equal"):
@@ -2503,22 +2570,18 @@ def parse_3d(code: str, force_implicit: bool = False) -> Surface3D:
                 if vv is not None:
                     surf.alpha = clamp(vv, 0.25, 1.0)
 
-    m_coord = re.search(r"coordinates\s*\{", chunk, re.I)
+    chunk = chunk.strip().split(r"\addlegendentry", 1)[0].strip()
+    m_coord = re.match(r"coordinates\s*\{", chunk, re.I)
     if m_coord:
-        try:
-            src, _ = _match_brace(chunk, m_coord.end() - 1)
-        except EvalError:
-            src = ""
-        pts = []
-        for trip in re.findall(r"\(\s*([^,()]+),\s*([^,()]+),\s*([^,()]+)\s*\)", src):
-            try:
-                pts.append((float(trip[0]), float(trip[1]), float(trip[2])))
-            except ValueError:
-                continue
-        if pts:
-            surf.kind = "line"
-            surf.points = pts
-            return surf
+        src, _ = _match_brace(chunk, m_coord.end() - 1)
+        coord = re.compile(r"\(\s*([^,()]+),\s*([^,()]+),\s*([^,()]+)\s*\)")
+        if coord.sub("", src).strip():
+            raise RenderError("مختصات سری سه‌بعدی معتبر نیست")
+        surf.points = [tuple(map(float, match)) for match in coord.findall(src)]
+        if not surf.points:
+            raise RenderError("سری سه‌بعدی فاقد نقطه است")
+        surf.kind = "line"
+        return surf
 
     groups: List[str] = []
     i = chunk.find("{")
@@ -2532,9 +2595,9 @@ def parse_3d(code: str, force_implicit: bool = False) -> Surface3D:
 
     if len(groups) >= 3 and not force_implicit:
         try:
-            surf.fx = compile_expression(groups[0])
-            surf.fy = compile_expression(groups[1])
-            surf.fz = compile_expression(groups[2])
+            surf.fx = compile_expression(groups[0], degrees=degrees)
+            surf.fy = compile_expression(groups[1], degrees=degrees)
+            surf.fz = compile_expression(groups[2], degrees=degrees)
             surf.kind = "param"
             return surf
         except EvalError:
@@ -2542,10 +2605,14 @@ def parse_3d(code: str, force_implicit: bool = False) -> Surface3D:
 
     expr_src = groups[0] if groups else chunk.strip().rstrip(";")
     if not expr_src:
-        expr_src = "sin(sqrt(x^2+y^2))"
-    comp = compile_expression(expr_src)
+        raise RenderError("عبارت سطح سه‌بعدی خالی است")
+    equation = "=" in expr_src and (force_implicit or not re.match(r"\s*z\s*=", expr_src))
+    if equation:
+        lhs, rhs = expr_src.split("=", 1)
+        expr_src = f"({lhs})-({rhs})"
+    comp = compile_expression(expr_src, degrees=degrees)
     surf.fz = comp
-    if force_implicit or ("z" in comp.variables):
+    if force_implicit or equation or ("z" in comp.variables):
         surf.kind = "implicit"
         surf.equal_aspect = True
     else:
@@ -2589,32 +2656,75 @@ def _extract_implicit_tris(
     n_grid: int,
 ) -> List[Tuple[Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float]]]:
     """استخراج شبکه مثلثی سطح ضمنی F(x,y,z)=0 با Kuhn Marching Tetrahedra."""
-    n = int(clamp(n_grid, 10, 26))      # محدودیت ایمن O(N^3)
-    xs = [xdom[0] + (xdom[1] - xdom[0]) * i / (n - 1) for i in range(n)]
-    ys = [ydom[0] + (ydom[1] - ydom[0]) * j / (n - 1) for j in range(n)]
-    zs = [zdom[0] + (zdom[1] - zdom[0]) * k / (n - 1) for k in range(n)]
+    n = int(clamp(n_grid, 8, 96))
+
+    def axis(domain):
+        lo, hi = domain
+        values = [lo + (hi - lo) * i / (n - 1) for i in range(n)]
+        if lo < 0 < hi and all(abs(v) > (hi - lo) * 1e-14 for v in values):
+            values.append(0.0)
+        return sorted(values)
+
+    xs, ys, zs = map(axis, (xdom, ydom, zdom))
+
+    # Positive powers and absolute values have the same zero set as their operand.
+    # Use the operand for crossing tests so tangent roots do not disappear.
+    root = expr.root
+    while True:
+        if isinstance(root, _Bin) and root.op == "-" and isinstance(root.right, _Num) and root.right.value == 0:
+            root = root.left
+        elif (isinstance(root, _Bin) and root.op == "**"
+                and isinstance(root.right, _Num) and root.right.value > 0
+                and root.right.value.is_integer()):
+            root = root.left
+        elif isinstance(root, _Call) and root.name in ("abs", "fabs") and len(root.args) == 1:
+            root = root.args[0]
+        else:
+            break
+    if root is not expr.root:
+        expr = CompiledExpression(expr.source, root, expr.variables, expr._degrees)
+
+    def value(p):
+        return expr.evaluate(dict(zip(("x", "y", "z"), p)), nan_on_error=True)
 
     grid = [
-        [[expr.evaluate({"x": xs[i], "y": ys[j], "z": zs[k]}, nan_on_error=True)
-          for i in range(n)] for j in range(n)]
-        for k in range(n)
+        [[value((x, y, z)) for x in xs] for y in ys]
+        for z in zs
     ]
 
+    crossings = {}
+
     def interp(p1, f1, p2, f2):
-        denom = f1 - f2
-        t = 0.5 if abs(denom) < 1e-12 else f1 / denom
-        return (
-            p1[0] + t * (p2[0] - p1[0]),
-            p1[1] + t * (p2[1] - p1[1]),
-            p1[2] + t * (p2[2] - p1[2]),
-        )
+        if not f1:
+            return p1
+        if not f2:
+            return p2
+        key = (p1, p2) if p1 < p2 else (p2, p1)
+        hit = crossings.get(key)
+        if hit is None:
+            a, b = p1, p2
+            for _ in range(10):
+                mid = tuple((u + v) / 2.0 for u, v in zip(a, b))
+                fm = value(mid)
+                if not math.isfinite(fm):
+                    return None
+                if fm == 0:
+                    a = b = mid
+                    break
+                if (f1 < 0) == (fm < 0):
+                    a = mid
+                else:
+                    b = mid
+            hit = tuple((u + v) / 2.0 for u, v in zip(a, b))
+            crossings[key] = hit
+        return hit
 
     tris: List[Tuple[Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float]]] = []
-    for k in range(n - 1):
+    for k in range(len(zs) - 1):
         z0, z1 = zs[k], zs[k + 1]
-        for j in range(n - 1):
+        for j in range(len(ys) - 1):
             y0, y1 = ys[j], ys[j + 1]
-            for i in range(n - 1):
+            for i in range(len(xs) - 1):
                 x0, x1 = xs[i], xs[i + 1]
                 vals = (
                     grid[k][j][i],
@@ -2659,7 +2769,30 @@ def _extract_implicit_tris(
                         q10 = interp(pos[1][0], pos[1][1], neg[0][0], neg[0][1])
                         tris.append((q00, q01, q11))
                         tris.append((q00, q11, q10))
-    return tris
+    return [tri for tri in tris if None not in tri and len(set(tri)) == 3]
+
+
+
+def _surface_grid(surface: Surface3D):
+    x0, x1 = surface.xdom
+    y0, y1 = surface.ydom
+    n = surface.samples
+    result = []
+    for j in range(n):
+        y = y0 + (y1 - y0) * j / (n - 1)
+        row = []
+        for i in range(n):
+            x = x0 + (x1 - x0) * i / (n - 1)
+            env = {"x": x, "y": y, "u": x, "v": y}
+            z = surface.fz.evaluate(env, nan_on_error=True)
+            if surface.kind == "param":
+                x = surface.fx.evaluate(env, nan_on_error=True)
+                y_point = surface.fy.evaluate(env, nan_on_error=True)
+            else:
+                y_point = y
+            row.append((x, y_point, z))
+        result.append(row)
+    return result
 
 
 def build_3d_svg(
@@ -2673,66 +2806,41 @@ def build_3d_svg(
     wire_color: Optional[str] = None,
     force_implicit: bool = False,
 ) -> SVG:
-    surf = parse_3d(code, force_implicit=force_implicit)
+    surfaces = _parse_3d_series(code, force_implicit)
+    first = surfaces[0]
+    solid = next((surface for surface in surfaces if surface.kind != "line"), None)
+    colormap_name = solid.colormap_name if solid else first.colormap_name
+    colorbar = colorbar and solid is not None
     svg = SVG(width, height)
     project = _project_factory(azim, elev)
 
-    Z: List[List[float]] = []
-    P: List[List[Tuple[float, float, float]]] = []
-    implicit_tris: List[Tuple[Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float]]] = []
-    x0, x1 = surf.xdom
-    y0, y1 = surf.ydom
-
-    if surf.kind == "implicit":
-        implicit_tris = _extract_implicit_tris(surf.fz, surf.xdom, surf.ydom, surf.zdom,
-                                               min(surf.samples, 22))
-        if not implicit_tris:
-            raise RenderError("سطح ضمنی F(x,y,z)=0 هیچ تقاطعی در بازه مشخص‌شده ندارد")
-        xlo, xhi = surf.xdom
-        ylo, yhi = surf.ydom
-        zlo, zhi = surf.zdom
-    elif surf.kind == "line":
-        xs_l = [p[0] for p in surf.points]
-        ys_l = [p[1] for p in surf.points]
-        zs_l = [p[2] for p in surf.points]
-        xlo, xhi = min(xs_l), max(xs_l)
-        ylo, yhi = min(ys_l), max(ys_l)
-        zlo, zhi, _ = robust_range(zs_l, 0.05, clip_outliers=False)
-    else:
-        nx = ny = surf.samples
-        xs = [x0 + (x1 - x0) * i / (nx - 1) for i in range(nx)]
-        ys = [y0 + (y1 - y0) * j / (ny - 1) for j in range(ny)]
-        if surf.kind == "z":
-            for yv in ys:
-                row_z: List[float] = []
-                row_p: List[Tuple[float, float, float]] = []
-                for xv in xs:
-                    zv = surf.fz.evaluate({"x": xv, "y": yv}, nan_on_error=True)
-                    row_z.append(zv)
-                    row_p.append((xv, yv, zv if math.isfinite(zv) else 0.0))
-                Z.append(row_z)
-                P.append(row_p)
+    grids, implicit, lines = [], [], []
+    all_points = []
+    for i, surface in enumerate(surfaces):
+        if surface.kind == "line":
+            lines.append((i, surface.points))
+            points = surface.points
+        elif surface.kind == "implicit":
+            triangles = _extract_implicit_tris(
+                surface.fz, surface.xdom, surface.ydom, surface.zdom, surface.samples,
+            )
+            if not triangles:
+                raise RenderError(f"سری {i + 1}: شبکهٔ نمونه‌برداری سطح ضمنی را پیدا نکرد")
+            implicit.append((surface, triangles))
+            points = [(a, b, c) for a in surface.xdom for b in surface.ydom for c in surface.zdom]
         else:
-            for vv in ys:
-                row_z = []
-                row_p = []
-                for uu in xs:
-                    env = {"u": uu, "v": vv, "x": uu, "y": vv}
-                    xv = surf.fx.evaluate(env, nan_on_error=True)
-                    yv2 = surf.fy.evaluate(env, nan_on_error=True)
-                    zv = surf.fz.evaluate(env, nan_on_error=True)
-                    row_z.append(zv)
-                    row_p.append((xv, yv2, zv))
-                Z.append(row_z)
-                P.append(row_p)
-        allz = [v for row in Z for v in row if math.isfinite(v)]
-        if not allz:
-            raise RenderError("سطح سه‌بعدی هیچ نقطه معتبری تولید نکرد")
-        zlo, zhi, _ = robust_range(allz, 0.02, clip_outliers=True)
-        allx = [p[0] for row in P for p in row if math.isfinite(p[0])]
-        ally = [p[1] for row in P for p in row if math.isfinite(p[1])]
-        xlo, xhi = (min(allx), max(allx)) if allx else (x0, x1)
-        ylo, yhi = (min(ally), max(ally)) if ally else (y0, y1)
+            grid = _surface_grid(surface)
+            grids.append((i, surface, grid))
+            points = [p for row in grid for p in row]
+        valid = [p for p in points if all(map(math.isfinite, p))]
+        if not valid:
+            raise RenderError(f"سری {i + 1} هیچ نقطهٔ سه‌بعدی معتبر تولید نکرد")
+        all_points.extend(valid)
+
+    xs, ys, zs = zip(*all_points)
+    xlo, xhi = min(xs), max(xs)
+    ylo, yhi = min(ys), max(ys)
+    zlo, zhi, _ = robust_range(zs, 0.02, clip_outliers=len(surfaces) == 1 and not lines and not implicit)
 
     if xhi - xlo < 1e-9:
         xlo, xhi = xlo - 1.0, xhi + 1.0
@@ -2744,9 +2852,10 @@ def build_3d_svg(
 
     # نسبت ابعاد واقعی در حالت equal_aspect
     max_span = max(xspan, yspan, zspan)
-    sx_n = max_span if surf.equal_aspect else xspan
-    sy_n = max_span if surf.equal_aspect else yspan
-    sz_n = max_span if surf.equal_aspect else zspan
+    equal_aspect = any(surface.equal_aspect for surface in surfaces)
+    sx_n = max_span if equal_aspect else xspan
+    sy_n = max_span if equal_aspect else yspan
+    sz_n = max_span if equal_aspect else zspan
 
     def nrm(x: float, y: float, z: float) -> Tuple[float, float, float]:
         return (
@@ -2760,7 +2869,7 @@ def build_3d_svg(
     sxv = [p[0] for p in proj_all]
     syv = [p[1] for p in proj_all]
     bbw, bbh = max(sxv) - min(sxv), max(syv) - min(syv)
-    cb_w = 90 if colorbar and surf.kind != "line" else 0
+    cb_w = 90 if colorbar else 0
     avail_w, avail_h = max(width - 110 - cb_w, 60.0), max(height - 110, 60.0)
     scale = min(avail_w / bbw, avail_h / bbh) if bbw > 0 and bbh > 0 else 1.0
     cx = (width - cb_w) / 2.0 + 12.0
@@ -2796,104 +2905,58 @@ def build_3d_svg(
         draw_edge(k, top=False)
 
     light = (-0.45, -0.55, 0.70)
-    ln = math.sqrt(sum(c * c for c in light))
-    light = (light[0] / ln, light[1] / ln, light[2] / ln)
+    length = math.hypot(*light)
+    light = tuple(value / length for value in light)
+    faces = []
 
-    if surf.kind == "line":
+    def add_face(points, opacity):
+        projected = [to2d(*p) for p in points]
+        depth = sum(p[2] for p in projected) / len(projected)
+        a, b, c = (nrm(*p) for p in (points[0], points[1], points[-1]))
+        u = tuple(v - w for v, w in zip(b, a))
+        v = tuple(v - w for v, w in zip(c, a))
+        normal = (u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0])
+        dot = abs(sum(x * y for x, y in zip(normal, light))) / (math.hypot(*normal) or 1.0)
+        shade = 0.42 + 0.58 * dot
+        mean_z = sum(p[2] for p in points) / len(points)
+        r, g, b = colormap((mean_z - zlo) / zspan, colormap_name)
+        faces.append((depth, [(x, y) for x, y, _ in projected], rgb_hex(r * shade, g * shade, b * shade), opacity))
+
+    for surface, triangles in implicit:
+        for triangle in triangles:
+            add_face(triangle, surface.alpha)
+    if mode in ("surface", "both"):
+        for _, surface, grid in grids:
+            for above, below in zip(grid, grid[1:]):
+                for a, b, c, d in zip(above, above[1:], below[1:], below):
+                    if all(math.isfinite(v) for p in (a, b, c, d) for v in p):
+                        add_face([(x, y, clamp(z, zlo, zhi)) for x, y, z in (a, b, c, d)], surface.alpha)
+    for _, polygon, color, opacity in sorted(faces, key=lambda face: -face[0]):
+        svg.poly(polygon, fill=color, stroke=color, sw=0.45, op=opacity)
+
+    def draw_line(points, color, width, opacity=1.0):
         cmds, pen = [], False
-        for xv, yv, zv in surf.points:
-            if not (math.isfinite(xv) and math.isfinite(yv) and math.isfinite(zv)):
+        for x, y, z in points:
+            if not all(map(math.isfinite, (x, y, z))):
                 pen = False
                 continue
-            p = to2d(xv, yv, zv)
-            cmds.append(f"{'M' if not pen else 'L'} {p[0]:.2f} {p[1]:.2f}")
+            px, py, _ = to2d(x, y, clamp(z, zlo, zhi))
+            cmds.append(f"{'M' if not pen else 'L'} {px:.2f} {py:.2f}")
             pen = True
-        if cmds:
-            svg.path(" ".join(cmds), stroke="#0072b2", sw=2.4)
-    elif surf.kind == "implicit":
-        faces: List[Tuple[float, List[Tuple[float, float]], str]] = []
-        for t0, t1, t2 in implicit_tris:
-            p0, p1, p2 = to2d(*t0), to2d(*t1), to2d(*t2)
-            depth = (p0[2] + p1[2] + p2[2]) / 3.0
-            a, b, d = nrm(*t0), nrm(*t1), nrm(*t2)
-            u = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
-            v = (d[0] - a[0], d[1] - a[1], d[2] - a[2])
-            nv = (u[1] * v[2] - u[2] * v[1],
-                  u[2] * v[0] - u[0] * v[2],
-                  u[0] * v[1] - u[1] * v[0])
-            nl = math.sqrt(sum(c * c for c in nv)) or 1.0
-            lam = abs((nv[0] * light[0] + nv[1] * light[1] + nv[2] * light[2]) / nl)
-            shade = 0.42 + 0.58 * lam
-            z_avg = (t0[2] + t1[2] + t2[2]) / 3.0
-            r, g, bl = colormap((z_avg - zlo) / zspan, surf.colormap_name)
-            faces.append((depth, [(p0[0], p0[1]), (p1[0], p1[1]), (p2[0], p2[1])],
-                          rgb_hex(r * shade, g * shade, bl * shade)))
-        faces.sort(key=lambda f: -f[0])
-        for _, poly_pts, col in faces:
-            svg.poly(poly_pts, fill=col, stroke=col, sw=0.45, op=surf.alpha)
-    else:
-        quads: List[Tuple[float, List[Tuple[float, float]], str]] = []
-        ny_, nx_ = len(P), len(P[0])
-        for j in range(ny_ - 1):
-            for i in range(nx_ - 1):
-                c00, c10, c11, c01 = P[j][i], P[j][i + 1], P[j + 1][i + 1], P[j + 1][i]
-                z00, z10, z11, z01 = Z[j][i], Z[j][i + 1], Z[j + 1][i + 1], Z[j + 1][i]
-                if not all(math.isfinite(v) for v in (z00, z10, z11, z01)):
-                    continue
-                if any(not math.isfinite(c[m_i]) for c in (c00, c10, c11, c01) for m_i in range(3)):
-                    continue
-                zc = (clamp(z00, zlo, zhi), clamp(z10, zlo, zhi),
-                      clamp(z11, zlo, zhi), clamp(z01, zlo, zhi))
-                p0 = to2d(c00[0], c00[1], zc[0])
-                p1 = to2d(c10[0], c10[1], zc[1])
-                p2 = to2d(c11[0], c11[1], zc[2])
-                p3 = to2d(c01[0], c01[1], zc[3])
-                depth = (p0[2] + p1[2] + p2[2] + p3[2]) / 4.0
-                a, b, d = nrm(c00[0], c00[1], zc[0]), nrm(c10[0], c10[1], zc[1]), nrm(c01[0], c01[1], zc[3])
-                u = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
-                v = (d[0] - a[0], d[1] - a[1], d[2] - a[2])
-                nv = (u[1] * v[2] - u[2] * v[1],
-                      u[2] * v[0] - u[0] * v[2],
-                      u[0] * v[1] - u[1] * v[0])
-                nl = math.sqrt(sum(c * c for c in nv)) or 1.0
-                lam = abs((nv[0] * light[0] + nv[1] * light[1] + nv[2] * light[2]) / nl)
-                shade = 0.42 + 0.58 * lam
-                t_val = ((z00 + z10 + z11 + z01) / 4.0 - zlo) / zspan
-                r, g, bl = colormap(t_val, surf.colormap_name)
-                quads.append(
-                    (depth, [(p0[0], p0[1]), (p1[0], p1[1]), (p2[0], p2[1]), (p3[0], p3[1])],
-                     rgb_hex(r * shade, g * shade, bl * shade))
-                )
-        quads.sort(key=lambda q: -q[0])          # الگوریتم نقاش: دورترین‌ها اول
-        if mode in ("surface", "both"):
-            for _, poly_pts, col in quads:
-                svg.poly(poly_pts, fill=col, stroke=col, sw=0.5, op=surf.alpha)
-        if mode in ("wire", "both"):
-            wc = wire_color or "#0072b2"
-            for j in range(ny_):
-                cmds, pen = [], False
-                for i in range(nx_):
-                    z = Z[j][i]
-                    if not math.isfinite(z):
-                        pen = False
-                        continue
-                    p = to2d(P[j][i][0], P[j][i][1], clamp(z, zlo, zhi))
-                    cmds.append(f"{'M' if not pen else 'L'} {p[0]:.2f} {p[1]:.2f}")
-                    pen = True
-                if cmds:
-                    svg.path(" ".join(cmds), stroke=wc, sw=0.95, op=0.8)
-            for i in range(nx_):
-                cmds, pen = [], False
-                for j in range(ny_):
-                    z = Z[j][i]
-                    if not math.isfinite(z):
-                        pen = False
-                        continue
-                    p = to2d(P[j][i][0], P[j][i][1], clamp(z, zlo, zhi))
-                    cmds.append(f"{'M' if not pen else 'L'} {p[0]:.2f} {p[1]:.2f}")
-                    pen = True
-                if cmds:
-                    svg.path(" ".join(cmds), stroke="#56b4e9", sw=0.95, op=0.8)
+        if len(cmds) == 1:
+            px, py, _ = to2d(*next(p for p in points if all(map(math.isfinite, p))))
+            svg.circle(px, py, width, fill=color)
+        elif cmds:
+            svg.path(" ".join(cmds), stroke=color, sw=width, op=opacity)
+
+    if mode in ("wire", "both"):
+        for i, _, grid in grids:
+            for row in grid:
+                draw_line(row, wire_color or to_hex(None, i), 0.95, 0.8)
+            for column in zip(*grid):
+                draw_line(column, "#56b4e9", 0.95, 0.8)
+    for i, points in lines:
+        draw_line(points, to_hex(None, i), 2.4)
 
     for k in front_ids:
         draw_edge(k, top=True)
@@ -2936,12 +2999,12 @@ def build_3d_svg(
     svg.text(pm[0] - 32, pm[1], "z", size=12.5, anchor="middle",
              weight="bold", fill="#0f172a", halo=3.0)
 
-    if colorbar and surf.kind != "line":
+    if colorbar:
         cbx, cby, cbw, cbh = width - 64, 70, 18, max(height - 170, 40)
         nstrip = 48
         for i in range(nstrip):
             t = 1.0 - i / (nstrip - 1)
-            r, g, b = colormap(t, surf.colormap_name)
+            r, g, b = colormap(t, colormap_name)
             svg.rect(cbx, cby + cbh * i / nstrip, cbw, cbh / nstrip + 0.6,
                      fill=rgb_hex(r, g, b))
         svg.rect(cbx, cby, cbw, cbh, stroke="#334155", sw=1.0)
@@ -2952,8 +3015,8 @@ def build_3d_svg(
             svg.text(cbx + cbw + 7, yy + 3.5, fmt_num(v, zstep), size=9.5,
                      anchor="start", fill="#475569")
 
-    if surf.title:
-        svg.text((width - cb_w) / 2.0, 26, surf.title, size=14.5, anchor="middle",
+    if first.title:
+        svg.text((width - cb_w) / 2.0, 26, first.title, size=14.5, anchor="middle",
                  weight="bold", fill="#0f172a", math_fmt=True)
     return svg
 
@@ -2991,6 +3054,7 @@ class FEdge:
     v: str
     label: str = ""
     dashed: bool = False
+    directed: bool = True
 
 
 _MERMAID_NODE_RE = re.compile(
@@ -3024,7 +3088,116 @@ def _node_shape_label(m) -> Tuple[Optional[str], Optional[str]]:
 
 
 _MERMAID_EDGE_RE = re.compile(r"(-\.->|--+>|==+>|---+|-{2,})")
-_DOT_EDGE_RE = re.compile(r"([\w\u0600-\u06FF]+)\s*->\s*([\w\u0600-\u06FF]+)\s*(\[[^\]]*\])?")
+_DOT_TOKEN = re.compile(
+    r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/|^\s*#[^\n]*|'
+    r'->|--|[\w.]+|-\d+(?:\.\d+)?|[^\s]', re.M,
+)
+
+
+def _dot_flowchart(code: str, ensure, edges: List[FEdge]) -> str:
+    tokens = [m[0] for m in _DOT_TOKEN.finditer(code) if not m[0].lstrip().startswith(("//", "/*", "#"))]
+    stream = iter(tokens[tokens.index("{") + 1:])
+    token = next(stream, "")
+    direction = "TB"
+    defaults: Dict[str, str] = {}
+    shapes = {"box": "rect", "rect": "rect", "ellipse": "round", "oval": "round",
+              "diamond": "diamond", "circle": "circle", "doublecircle": "doublecircle", "point": "end"}
+
+    def pop():
+        nonlocal token
+        current, token = token, next(stream, "")
+        return current
+
+    def ident():
+        current = pop()
+        if current.startswith('"'):
+            return re.sub(r'\\(["\\n])', lambda m: " " if m[1] == "n" else m[1], current[1:-1])
+        if not re.fullmatch(r"[\w.-]+", current):
+            raise RenderError(f"شناسهٔ DOT نامعتبر است: {current}")
+        return current
+
+    def endpoint():
+        name = ident()
+        for _ in range(2):
+            if token != ":":
+                break
+            pop()
+            ident()
+        return name
+
+    def attributes():
+        attrs = {}
+        while token == "[":
+            pop()
+            while token and token != "]":
+                if token in (",", ";"):
+                    pop()
+                    continue
+                key = ident().lower()
+                if pop() != "=":
+                    raise RenderError("ویژگی DOT باید مقدار داشته باشد")
+                attrs[key] = ident()
+            if pop() != "]":
+                raise RenderError("فهرست ویژگی‌های DOT بسته نشده است")
+        return attrs
+
+    def rank(value):
+        nonlocal direction
+        if value.upper() in ("TB", "BT", "TD", "LR", "RL"):
+            direction = value.upper()
+
+    def node(name, attrs):
+        nd = ensure(name)
+        if "label" in attrs:
+            nd.label = attrs["label"]
+        if "shape" in attrs:
+            nd.shape = shapes.get(attrs["shape"].lower(), "rect")
+
+    defined = set()
+    edge_defaults = {}
+    while token and token != "}":
+        if token in (";", ","):
+            pop()
+            continue
+        keyword = token.lower()
+        name = endpoint()
+        if token == "=":
+            pop()
+            value = ident()
+            if name.lower() == "rankdir":
+                rank(value)
+            continue
+        if keyword in ("graph", "node", "edge") and token == "[":
+            attrs = attributes()
+            if keyword == "node":
+                defaults.update(attrs)
+            elif keyword == "edge":
+                edge_defaults.update(attrs)
+            elif "rankdir" in attrs:
+                rank(attrs["rankdir"])
+            continue
+        if token in ("--", "->"):
+            chain = []
+            while token in ("--", "->"):
+                operator = pop()
+                chain.append((operator, endpoint()))
+            attrs = {**edge_defaults, **attributes()}
+            for operator, dest in chain:
+                for nid in (name, dest):
+                    if nid not in defined:
+                        node(nid, defaults)
+                        defined.add(nid)
+                edges.append(FEdge(name, dest, attrs.get("label", ""),
+                                   attrs.get("style") in ("dashed", "dotted"),
+                                   operator == "->" and attrs.get("dir") != "none"))
+                name = dest
+            continue
+        attrs = attributes()
+        node(name, attrs if name in defined else {**defaults, **attrs})
+        defined.add(name)
+    if token != "}":
+        raise RenderError("بلوک DOT بسته نشده است")
+    return direction
 
 
 def parse_flowchart(code: str, is_fsm: bool = False) -> Tuple[List[FNode], List[FEdge], str]:
@@ -3044,63 +3217,37 @@ def parse_flowchart(code: str, is_fsm: bool = False) -> Tuple[List[FNode], List[
                                      or "flowchart" in m_mmd.group(0).lower()
                                      or "state" in m_mmd.group(0).lower()))
     if m_mmd and m_mmd.group(1):
-        direction = "TD" if m_mmd.group(1).upper() in ("TD", "TB") else "LR"
-
-    mm_rd = re.search(r"rankdir\s*=\s*(TD|TB|LR|BT|RL)", s, re.I)
-    if mm_rd:
-        direction = "TD" if mm_rd.group(1).upper() in ("TD", "TB") else "LR"
+        direction = m_mmd.group(1).upper()
 
     is_dot = (not is_mermaid_hdr) and bool(
         re.search(r"^\s*(?:strict\s+)?(?:di)?graph\b[^{;\n]*\{", s, re.I | re.M))
-    cleaned = re.sub(r"//[^\n]*", "", s)
-    cleaned = re.sub(r"/\*.*?\*/", "", cleaned, flags=re.S)
-
     if is_dot:
-        for m in re.finditer(r"([\w\u0600-\u06FF]+)\s*\[([^\]]*)\]", cleaned):
-            nid, attrs = m.group(1), m.group(2)
-            if nid.lower() in ("graph", "digraph", "node", "edge", "subgraph"):
-                continue
-            nd = ensure(nid)
-            ml = (re.search(r'label\s*=\s*"([^"]*)"', attrs)
-                  or re.search(r"label\s*=\s*([^\s,\]]+)", attrs))
-            if ml:
-                nd.label = ml.group(1)
-            ms = re.search(r"shape\s*=\s*(\w+)", attrs)
-            if ms:
-                sh = ms.group(1).lower()
-                nd.shape = {
-                    "box": "rect", "rect": "rect", "ellipse": "round",
-                    "diamond": "diamond", "circle": "circle",
-                    "doublecircle": "doublecircle", "oval": "round", "point": "circle",
-                }.get(sh, "rect")
-        for m in _DOT_EDGE_RE.finditer(cleaned):
-            u, v = m.group(1), m.group(2)
-            ensure(u)
-            ensure(v)
-            lab = ""
-            if m.group(3):
-                ml = (re.search(r'label\s*=\s*"([^"]*)"', m.group(3))
-                      or re.search(r"label\s*=\s*([^\s,\]]+)", m.group(3)))
-                if ml:
-                    lab = ml.group(1)
-            edges.append(FEdge(u, v, lab))
+        direction = _dot_flowchart(s, ensure, edges)
+        if not nodes:
+            raise RenderError("هیچ گره‌ای در DOT یافت نشد")
         return list(nodes.values()), edges, direction
 
     # --- Mermaid / FSM DSL ---
-    for line in cleaned.splitlines():
+    for line in s.splitlines():
         line = line.strip().rstrip(";")
-        if not line or line.startswith("%%"):
+        if not line or line.startswith(("%%", "//")):
             continue
         if re.match(r"^(?:flowchart|graph|stateDiagram(?:-v2)?|subgraph|end|style|classDef|linkStyle)\b",
                     line, re.I):
             m2 = re.match(r"^(?:flowchart|graph)\s+(TD|TB|LR|RL|BT)", line, re.I)
             if m2:
-                direction = "TD" if m2.group(1).upper() in ("TD", "TB") else "LR"
+                direction = m2.group(1).upper()
             continue
 
         m_init = re.match(r"^(?:\[\*\]\s*-->|init(?:ial)?\s+)\s*([\w\u0600-\u06FF]+)", line, re.I)
         if m_init:
             ensure(m_init.group(1)).initial = True
+            continue
+        m_final = re.fullmatch(r"(\w+)\s*-->\s*\[\*\](?:\s*:\s*(.+))?", line)
+        if m_final:
+            ensure(m_final[1])
+            ensure("[*]").shape = "end"
+            edges.append(FEdge(m_final[1], "[*]", m_final[2] or ""))
             continue
         m_acc = re.match(r"^accept(?:ing)?\s+(.+)$", line, re.I)
         if m_acc:
@@ -3122,6 +3269,7 @@ def parse_flowchart(code: str, is_fsm: bool = False) -> Tuple[List[FNode], List[
             i = 0
             label_pending = ""
             dashed_pending = False
+            directed_pending = True
             cur_node = None
             while i < len(parts):
                 chunk = parts[i].strip()
@@ -3134,12 +3282,13 @@ def parse_flowchart(code: str, is_fsm: bool = False) -> Tuple[List[FNode], List[
                         if lab is not None:
                             nd.label, nd.shape = lab, shape
                         if cur_node is not None:
-                            edges.append(FEdge(cur_node, nd.nid, label_pending, dashed=dashed_pending))
+                            edges.append(FEdge(cur_node, nd.nid, label_pending, dashed_pending, directed_pending))
                             label_pending = ""
                             dashed_pending = False
                         cur_node = nd.nid
                 else:
                     sep = chunk
+                    directed_pending = sep.endswith(">")
                     if "." in sep:
                         dashed_pending = True
                     nxt = parts[i + 1].strip() if i + 1 < len(parts) else ""
@@ -3242,6 +3391,8 @@ def _layered_layout(nodes: List[FNode], edges: List[FEdge]):
 
 
 def _node_size(nd: FNode, fs: float = 12.5) -> Tuple[float, float]:
+    if nd.shape == "end":
+        return 21.0, 21.0
     tw = max(30.0, _visible_text_len(nd.label or nd.nid) * fs * 0.64)
     if nd.shape == "diamond":
         return tw + 70.0, 64.0
@@ -3252,7 +3403,9 @@ def _node_size(nd: FNode, fs: float = 12.5) -> Tuple[float, float]:
 
 
 def build_flowchart_svg(code: str, is_fsm: bool = False) -> SVG:
+    is_fsm = is_fsm or bool(re.match(r"\s*stateDiagram(?:-v2)?\b", code, re.I))
     nodes, edges, direction = parse_flowchart(code, is_fsm=is_fsm)
+    horizontal = direction in ("LR", "RL")
     order, layer, back = _layered_layout(nodes, edges)
     nmap = {n.nid: n for n in nodes}
     sizes = {n.nid: _node_size(n) for n in nodes}
@@ -3266,7 +3419,7 @@ def build_flowchart_svg(code: str, is_fsm: bool = False) -> SVG:
     margin = 76.0
 
     pos2d: Dict[str, Tuple[float, float]] = {}
-    if direction == "LR":
+    if horizontal:
         xs_off = [margin + sum(layer_w[:k]) + col_gap * k for k in range(n_layers)]
         W = int(xs_off[-1] + layer_w[-1] + margin)
         H = int(margin * 2 + max_rows * (max_h + row_gap) + 30)
@@ -3295,6 +3448,11 @@ def build_flowchart_svg(code: str, is_fsm: bool = False) -> SVG:
                 pos2d[n] = (x + w / 2.0, ys_off[k] + row_h[k] / 2.0)
                 x += w + row_gap * 1.4
 
+    if direction == "RL":
+        pos2d = {n: (W - x, y) for n, (x, y) in pos2d.items()}
+    elif direction == "BT":
+        pos2d = {n: (x, H - y) for n, (x, y) in pos2d.items()}
+
     svg = SVG(max(W, 340), max(H, 230), shape_rtl=False)
     edge_labels: List[Tuple[float, float, str]] = []
 
@@ -3302,7 +3460,7 @@ def build_flowchart_svg(code: str, is_fsm: bool = False) -> SVG:
         w, h = sizes[nd.nid]
         L = math.hypot(dx, dy) or 1.0
         dx, dy = dx / L, dy / L
-        if nd.shape in ("circle", "doublecircle"):
+        if nd.shape in ("circle", "doublecircle", "end"):
             r = w / 2.0
             return cx + dx * r, cy + dy * r
         if nd.shape == "diamond":
@@ -3332,6 +3490,7 @@ def build_flowchart_svg(code: str, is_fsm: bool = False) -> SVG:
         x2, y2 = pos2d[v]
         merged_lbl = ", ".join(e.label for e in elist if e.label)
         is_dashed = any(e.dashed for e in elist)
+        directed = any(e.directed for e in elist)
 
         if u == v:                                   # حلقه خودی چسبیده به مرز بالا
             _, h_u = sizes[u]
@@ -3341,7 +3500,8 @@ def build_flowchart_svg(code: str, is_fsm: bool = False) -> SVG:
                 f"{x1 + 36:.1f} {top_y - 44:.1f} {x1 + 12:.1f} {top_y:.1f}",
                 stroke="#475569", sw=1.8, dash="5,4" if is_dashed else None,
             )
-            svg.arrow_head(x1 + 12.0, top_y, math.radians(68), "#475569", 9.0)
+            if directed:
+                svg.arrow_head(x1 + 12.0, top_y, math.radians(68), "#475569", 9.0)
             if merged_lbl:
                 edge_labels.append((x1, top_y - 42.0, merged_lbl))
             continue
@@ -3366,7 +3526,8 @@ def build_flowchart_svg(code: str, is_fsm: bool = False) -> SVG:
                 dash="5,4" if (is_dashed or (is_back and not is_fsm)) else None,
             )
             ang = math.atan2(sy2 - cyp, sx2 - cxp)
-            svg.arrow_head(sx2, sy2, ang, "#475569", 9.5)
+            if directed:
+                svg.arrow_head(sx2, sy2, ang, "#475569", 9.5)
             if merged_lbl:
                 bx = 0.25 * sx1 + 0.5 * cxp + 0.25 * sx2
                 by = 0.25 * sy1 + 0.5 * cyp + 0.25 * sy2
@@ -3374,7 +3535,7 @@ def build_flowchart_svg(code: str, is_fsm: bool = False) -> SVG:
             continue
 
         # Leads that skip columns can approach their destination from a free outside edge.
-        if not is_fsm and direction == "LR" and layer[v] - layer[u] > 1:
+        if not is_fsm and horizontal and layer[v] - layer[u] > 1:
             sides = (1, -1) if (y1 + y2) / 2 >= H / 2 else (-1, 1)
             obstacles = [box for n, box in boxes.items() if n not in (u, v)]
             for side in sides:
@@ -3389,7 +3550,8 @@ def build_flowchart_svg(code: str, is_fsm: bool = False) -> SVG:
             if points:
                 svg.path("M " + " L ".join(f"{x:.1f} {y:.1f}" for x, y in points),
                          stroke="#475569", sw=1.8, dash="5,4" if is_dashed else None)
-                svg.arrow_head(*q, -side * math.pi / 2, "#475569", 9.5)
+                if directed:
+                    svg.arrow_head(*q, -side * math.pi / 2, "#475569", 9.5)
                 if merged_lbl:
                     edge_labels.append(((p[0] + q[0]) / 2.0, lane + side * 13.0, merged_lbl))
                 if side > 0 and lower_lane + 12 < H - 18:
@@ -3398,7 +3560,7 @@ def build_flowchart_svg(code: str, is_fsm: bool = False) -> SVG:
                     upper_lane -= 12
                 continue
 
-        if not is_fsm and direction == "LR" and abs(dy) > 1:
+        if not is_fsm and horizontal and abs(dy) > 1:
             sx1, sy1 = boundary(nmap[u], x1, y1, dx, 0)
             sx2, sy2 = boundary(nmap[v], x2, y2, -dx, 0)
             midx = (sx1 + sx2) / 2.0
@@ -3409,7 +3571,7 @@ def build_flowchart_svg(code: str, is_fsm: bool = False) -> SVG:
             )
             ang = 0.0 if sx2 > midx else math.pi
             lx, ly = (sx1 + midx) / 2.0, sy1 - 8.0
-        elif not is_fsm and direction != "LR" and abs(dx) > 1:
+        elif not is_fsm and not horizontal and abs(dx) > 1:
             sx1, sy1 = boundary(nmap[u], x1, y1, 0, dy)
             sx2, sy2 = boundary(nmap[v], x2, y2, 0, -dy)
             midy = (sy1 + sy2) / 2.0
@@ -3427,7 +3589,8 @@ def build_flowchart_svg(code: str, is_fsm: bool = False) -> SVG:
                      dash="5,4" if is_dashed else None)
             ang = math.atan2(sy2 - sy1, sx2 - sx1)
             lx, ly = (sx1 + sx2) / 2.0, (sy1 + sy2) / 2.0 - 8.0
-        svg.arrow_head(sx2, sy2, ang, "#475569", 9.5)
+        if directed:
+            svg.arrow_head(sx2, sy2, ang, "#475569", 9.5)
         if merged_lbl:
             edge_labels.append((lx, ly, merged_lbl))
 
@@ -3438,6 +3601,10 @@ def build_flowchart_svg(code: str, is_fsm: bool = False) -> SVG:
     for nd in nodes:
         cx, cy = pos2d[nd.nid]
         w, h = sizes[nd.nid]
+        if nd.shape == "end":
+            svg.circle(cx, cy, w / 2.0, fill="#ffffff", stroke="#0f172a", sw=1.6)
+            svg.circle(cx, cy, w / 2.0 - 3.5, fill="#0f172a", stroke="#0f172a", sw=0.8)
+            continue
         fill, stroke = "#eff6ff", "#0072b2"
         if nd.shape == "diamond":
             fill, stroke = "#fef9c3", "#e69f00"
@@ -3447,9 +3614,11 @@ def build_flowchart_svg(code: str, is_fsm: bool = False) -> SVG:
             fill, stroke = "#fdf4ff", "#cc79a7"
 
         if nd.initial:
-            st_x = cx - w / 2.0 - 34.0
-            svg.line(st_x, cy, cx - w / 2.0 - 2.0, cy, stroke="#0f172a", sw=2.0)
-            svg.arrow_head(cx - w / 2.0 - 1.0, cy, 0.0, "#0f172a", 9.0)
+            dx = (1 if direction == "RL" else -1) if horizontal else 0
+            dy = 0 if horizontal else (1 if direction == "BT" else -1)
+            x, y = boundary(nd, cx, cy, dx, dy)
+            svg.line(x + 34 * dx, y + 34 * dy, x + dx, y + dy, stroke="#0f172a", sw=2.0)
+            svg.arrow_head(x + dx, y + dy, math.atan2(-dy, -dx), "#0f172a", 9.0)
 
         if nd.shape in ("circle", "doublecircle"):
             svg.circle(cx, cy, w / 2.0, fill=fill, stroke=stroke, sw=2.0)
@@ -3468,10 +3637,7 @@ def build_flowchart_svg(code: str, is_fsm: bool = False) -> SVG:
 
 
 def _render_flowchart_graphic(code: str, dpi: int, is_fsm: bool):
-    from engine_circuit import render_circuit
-
-    svg = build_flowchart_svg(code, is_fsm=is_fsm).finish()
-    return render_circuit(svg, tag="svg", dpi=dpi, strict=True)
+    return _render_plot_graphic(build_flowchart_svg(code, is_fsm=is_fsm).finish(), dpi)
 
 
 def render_flowchart(code: str, dpi: int = 150, is_fsm: bool = False) -> bytes:
@@ -3577,35 +3743,25 @@ sys.exit(0 if n else 3)
 
 
 def _combine_pngs(pngs: List[bytes], gap: int = 14) -> bytes:
-    if len(pngs) == 1 or pymupdf is None:
+    if len(pngs) == 1:
         return pngs[0]
-    pixmaps = [pymupdf.Pixmap(p) for p in pngs]
-    cols = 2 if len(pixmaps) in (2, 4) else 1
-    rows = math.ceil(len(pixmaps) / cols)
-    ws = [pm.width for pm in pixmaps]
-    hs = [pm.height for pm in pixmaps]
-    colw = [max(ws[r * cols + c] for r in range(rows) if r * cols + c < len(ws)) for c in range(cols)]
-    rowh = [max(hs[r * cols + c] for c in range(cols) if r * cols + c < len(hs)) for r in range(rows)]
-    W = sum(colw) + gap * (cols + 1)
-    H = sum(rowh) + gap * (rows + 1)
-    doc = pymupdf.open()
-    try:
-        page = doc.new_page(width=W, height=H)
-        page.draw_rect(pymupdf.Rect(0, 0, W, H), color=None, fill=(1, 1, 1))
-        y = gap
-        for r in range(rows):
-            x = gap
-            for c in range(cols):
-                i = r * cols + c
-                if i >= len(pixmaps):
-                    break
-                page.insert_image(pymupdf.Rect(x, y, x + ws[i], y + hs[i]), pixmap=pixmaps[i])
-                x += colw[c] + gap
-            y += rowh[r] + gap
-        pix = page.get_pixmap(matrix=pymupdf.Matrix(1, 1), alpha=False)
-        return pix.tobytes("png")
-    finally:
-        doc.close()
+    from PIL import Image
+    from engine_circuit import _check_raster_size
+
+    sizes = [_png_size(png) for png in pngs]
+    width = max(w for w, _ in sizes)
+    height = sum(h for _, h in sizes) + (len(pngs) - 1) * gap
+    _check_raster_size(width, height)
+    canvas = Image.new("RGB", (width, height), "white")
+    y = 0
+    for png, (w, h) in zip(pngs, sizes):
+        with Image.open(io.BytesIO(png)) as image:
+            picture = image.convert("RGBA")
+            canvas.paste(picture, ((width - w) // 2, y), picture)
+        y += h + gap
+    output = io.BytesIO()
+    canvas.save(output, format="PNG")
+    return output.getvalue()
 
 
 def run_matplotlib(
@@ -3744,34 +3900,38 @@ def render_error_png(
     return svg_to_png(svg.finish(), dpi)
 
 
+_PLOT_TAGS = {
+    "python": "matplotlib", "py": "matplotlib", "matplotlib": "matplotlib",
+    "python-plot": "matplotlib",
+    "mermaid": "flowchart", "dot": "flowchart", "graphviz": "flowchart",
+    "flowchart": "flowchart", "graph": "flowchart",
+    "fsm": "fsm", "state": "fsm", "mealy": "fsm", "moore": "fsm",
+    "plot-polar": "polar", "polar": "polar",
+    "plot-multi": "multi", "multi": "multi", "multipanel": "multi",
+    "plot-oblique": "oblique", "oblique": "oblique",
+    "plot3d-implicit": "implicit3d", "implicit3d": "implicit3d",
+    "implicit": "implicit3d", "quadric": "implicit3d",
+    "plot3d": "surface3d", "3d": "surface3d", "surface": "surface3d",
+    "diagram3d": "surface3d",
+    "tikz": "plot2d", "pgfplots": "plot2d", "plot": "plot2d",
+    "plot2d": "plot2d", "axis": "plot2d",
+}
+PLOT_FENCE_TAGS = frozenset(_PLOT_TAGS)
+
 def classify_code(code: str, block_tag: str = "") -> str:
     tag = (block_tag or "").strip().lower()
     s = code.strip()
-    tag_map = {
-        "python": "matplotlib", "py": "matplotlib", "matplotlib": "matplotlib",
-        "python-plot": "matplotlib",
-        "mermaid": "flowchart", "dot": "flowchart", "graphviz": "flowchart",
-        "flowchart": "flowchart", "graph": "flowchart",
-        "fsm": "fsm", "state": "fsm", "mealy": "fsm", "moore": "fsm",
-        "plot-polar": "polar", "polar": "polar",
-        "plot-multi": "multi", "multi": "multi", "multipanel": "multi",
-        "plot-oblique": "oblique", "oblique": "oblique",
-        "plot3d-implicit": "implicit3d", "implicit3d": "implicit3d",
-        "implicit": "implicit3d", "quadric": "implicit3d",
-        "plot3d": "surface3d", "3d": "surface3d", "surface": "surface3d",
-        "diagram3d": "surface3d",
-        "tikz": "plot2d", "pgfplots": "plot2d", "plot": "plot2d",
-        "plot2d": "plot2d", "axis": "plot2d",
-    }
-    if tag in tag_map:
-        return tag_map[tag]
+    if tag in _PLOT_TAGS:
+        if tag in {"tikz", "pgfplots", "axis"} and _ADDPLOT3_RE.search(s):
+            return "surface3d"
+        return _PLOT_TAGS[tag]
     if tag:
         m = re.search(
             r"(python|mermaid|dot|graphviz|plot3d-implicit|implicit|plot-polar|polar|"
             r"plot-multi|multi|plot-oblique|oblique|plot3d|3d|pgfplots|tikz|plot2d|"
             r"flowchart|fsm|state|mealy|moore)", tag)
         if m:
-            return tag_map.get(m.group(1), "plot2d")
+            return _PLOT_TAGS.get(m.group(1), "plot2d")
 
     low = s.lower()
     if s.startswith("{"):
@@ -3869,28 +4029,26 @@ def render(
         if kind == "matplotlib":
             data = run_matplotlib(code, dpi=dpi, isolated=isolated_matplotlib,
                                   allow_unsafe_python=allow_unsafe_python)
-        elif kind in {"flowchart", "fsm"}:
-            graphic = _render_flowchart_graphic(code, dpi, is_fsm=kind == "fsm")
+        else:
+            if kind in {"flowchart", "fsm"}:
+                svg = build_flowchart_svg(code, is_fsm=kind == "fsm")
+            elif kind == "polar":
+                svg = build_polar_svg(code, width or 680, height or 640)
+            elif kind == "multi":
+                svg = build_multi_panel_svg(code, width or 760, height or 0)
+            elif kind == "oblique":
+                svg = build_oblique_svg(code, width or 680, height or 600)
+            elif kind in {"surface3d", "implicit3d"}:
+                svg = build_3d_svg(
+                    code, width or 820, height or 620,
+                    mode=mode if mode in {"wire", "both"} else "surface",
+                    azim=azim, elev=elev, colorbar=colorbar, force_implicit=kind == "implicit3d",
+                )
+            else:
+                svg = build_plot2d_svg(code, width or 760, height or 500)
+            graphic = _render_plot_graphic(svg.finish(), dpi)
             data, vector = graphic.png, graphic.svg
             warnings.extend(graphic.warnings)
-        elif kind == "polar":
-            data = render_polar(code, width or 680, height or 640, dpi=dpi)
-        elif kind == "multi":
-            data = svg_to_png(build_multi_panel_svg(code, width or 760, height or 0).finish(), dpi)
-        elif kind == "oblique":
-            data = svg_to_png(build_oblique_svg(code, width or 680, height or 600).finish(), dpi)
-        elif kind == "implicit3d":
-            data = render_surface3d(code, width or 820, height or 620, dpi=dpi,
-                                    azim=azim, elev=elev, colorbar=colorbar,
-                                    force_implicit=True)
-        elif kind == "surface3d":
-            data = render_surface3d(
-                code, width or 820, height or 620, dpi=dpi,
-                mode=("wire" if mode == "wire" else "both" if mode == "both" else "surface"),
-                azim=azim, elev=elev, colorbar=colorbar,
-            )
-        else:
-            data = render_plot2d(code, width or 760, height or 500, dpi=dpi)
     except Exception as exc:
         logger.exception("render failed for kind=%s", kind)
         if strict:

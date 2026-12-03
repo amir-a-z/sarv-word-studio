@@ -61,7 +61,9 @@ class MathEngine:
         # تبدیل محیط‌های چندخطی به ماتریس برای رندر بی‌نقص در ورد
         s = re.sub(r"\\begin\{(align\*?|aligned|gather\*?|split|eqnarray\*?)\}", r"\\begin{matrix}", s)
         s = re.sub(r"\\end\{(align\*?|aligned|gather\*?|split|eqnarray\*?)\}", r"\\end{matrix}", s)
-        s = re.sub(r"\\(?:tag|label)\{[^{}]*\}", "", s)
+        s = re.sub(r"\\label\{[^{}]*\}", "", s)
+        s = re.sub(r"\\tag(\*)?\{([^{}]*)\}",
+                   lambda m: r"\quad\text{" + (m[2] if m[1] else f"({m[2]})") + "}", s)
 
         # بالانس کردن خودکار ترازهای left و right
         lefts = len(re.findall(r"\\left\b", s))
@@ -73,9 +75,10 @@ class MathEngine:
 
         return s
 
-    @lru_cache(maxsize=2048)
-    def latex_to_omml(self, raw_latex: str) -> str:
-        clean = self.clean_latex(raw_latex)
+    @staticmethod
+    @lru_cache(maxsize=256)
+    def latex_to_mathml(raw_latex: str) -> str:
+        clean = MathEngine.clean_latex(raw_latex)
         if not clean:
             raise ValueError("Empty formula")
 
@@ -95,10 +98,23 @@ class MathEngine:
 
         for k, v in ph_map.items():
             mathml_str = mathml_str.replace(k, v)
+        return mathml_str
+
+    @lru_cache(maxsize=2048)
+    def latex_to_omml(self, raw_latex: str) -> str:
+        mathml_str = self.latex_to_mathml(raw_latex)
 
         if self._xslt is not None:
             try:
+                from PIL import ImageColor
+
                 mml_tree = etree.fromstring(mathml_str.encode("utf-8"))
+                for node in mml_tree.xpath(".//*[@mathcolor]"):
+                    try:
+                        rgb = ImageColor.getcolor(node.get("mathcolor"), "RGB")
+                        node.set("mathcolor", "%02X%02X%02X" % rgb)
+                    except ValueError:
+                        node.attrib.pop("mathcolor", None)
                 omml_tree = self._xslt(mml_tree)
                 root = omml_tree.getroot()
                 if root is not None:

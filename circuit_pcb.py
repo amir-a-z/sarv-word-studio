@@ -342,7 +342,11 @@ def pcb_svg(result: PcbResult) -> str:
     for keep in board.keepouts:
         x, y = pos(*keep.lower)
         w, h = pos(*keep.upper)
-        svg.rect(x, y, w - x, h - y, fill="#dde2e4", stroke="#667786", sw=1)
+        ink = colors[keep.layers[0]] if len(keep.layers) == 1 else "#667786"
+        sides = " / ".join(tuple(_LAYERS)[layer] for layer in keep.layers)
+        svg.rect(x, y, w - x, h - y, fill="#dde2e4", stroke=ink, sw=1.6,
+                 dash="5 3" if keep.layers == (1,) else None)
+        svg.text((x + w) / 2, (y + h) / 2 + 3, sides, size=9, fill=ink, halo=2.2)
     for _, a, b in _copper(result):
         ax, ay = pos(*a[:2])
         bx, by = pos(*b[:2])
