@@ -778,6 +778,14 @@ class ApiCore:
             log.exception("validate_document")
             return {"issues": [{"type": "Validation", "error": "اعتبارسنجی سند ناموفق بود."}], "stats": {}}
 
+    def render_circuit_preview(self, content, line):
+        try:
+            if not isinstance(content, str) or type(line) is not int or line < 1:
+                return {"success": False, "error": "خط یا محتوای بلوک مدار نامعتبر است"}
+            return word_engine.render_circuit_preview(content, line)
+        except Exception as exc:
+            return {"success": False, "error": str(exc)}
+
     def render_preview(self, content, font_fa="B Nazanin", force=False):
         if not isinstance(content, str) and content is not None:
             return {"success": False, "html": "", "stats": {}, "issues": []}
@@ -1039,6 +1047,36 @@ class Api(ApiCore):
         except Exception as e:
             log.exception("select_output_folder")
             return {"success": False, "error": str(e)}
+
+    def save_pcb(self, board):
+        if not (_HAS_WEBVIEW and self._window is not None):
+            return {"success": False, "error": "پنجرهٔ ذخیره در دسترس نیست"}
+        if not isinstance(board, str) or not board.startswith("(kicad_pcb ") or len(board) > 2_000_000:
+            return {"success": False, "error": "دادهٔ برد KiCad نامعتبر است"}
+        try:
+            dialog = webview.FileDialog.SAVE if hasattr(webview, "FileDialog") else webview.SAVE_DIALOG
+            result = self._window.create_file_dialog(dialog, save_filename="circuit.kicad_pcb",
+                                                     file_types=("KiCad PCB (*.kicad_pcb)",))
+            if not result:
+                return {"success": False, "cancelled": True}
+            path = Path(result[0] if isinstance(result, (tuple, list)) else result)
+            if not path.suffix:
+                path = path.with_suffix(".kicad_pcb")
+                if path.exists():
+                    return {"success": False, "error": "فایل وجود دارد؛ نام کامل آن را در پنجرهٔ ذخیره انتخاب کنید"}
+            elif path.suffix.casefold() != ".kicad_pcb":
+                return {"success": False, "error": "پسوند فایل برد باید .kicad_pcb باشد"}
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
+                temp = Path(file.name)
+                try:
+                    file.write(board)
+                    file.close()
+                    os.replace(temp, path)
+                finally:
+                    temp.unlink(missing_ok=True)
+            return {"success": True, "filepath": str(path)}
+        except Exception as exc:
+            return {"success": False, "error": str(exc)}
 
 
 # ---------------------------------------------------------------------------
@@ -1625,6 +1663,11 @@ header.card {
   transform: translateY(-1px);
 }
 .btn-item-insert.unsup::after { content: " ⚠"; color: var(--warn); }
+.vc-render, .vc-save-pcb { padding: 3px 9px; font-size: 0.8rem; }
+.vc-graphic { margin: 8px; }
+.vc-graphic img { display: block; max-width: 100%; height: auto; margin: auto; }
+.vc-graphic ul { color: var(--warn); padding-inline-start: 1.5rem; }
+
 
 /* ================= محیط دوپنجره‌ای ================= */
 .workspace-card {
@@ -2078,6 +2121,16 @@ textarea#editor {
               <div class="ready-group-btns">
                 <button class="btn-item-insert" data-cap="circuit" data-s="circuit" data-keywords="مدار الکتریکی الکترونیکی شماتیک دیود مقاومت circuitikz tikz" type="button">شماتیک CircuiTikZ</button>
                 <button class="btn-item-insert" data-cap="spice" data-s="spice" data-keywords="مدار الکتریکی نت لیست شبیه سازی spice netlist" type="button">نت‌لیست SPICE</button>
+                <button class="btn-item-insert" data-cap="spice-sim" data-s="spiceSim" data-keywords="تحلیل گذرا آنالوگ ngspice" type="button">تحلیل گذرای SPICE</button>
+                <button class="btn-item-insert" data-cap="spice" data-s="spiceFiles" data-keywords="کتابخانه مدل فایل include lib spice" type="button">پیوست فایل مدل SPICE</button>
+                <button class="btn-item-insert" data-cap="logic" data-s="logic" data-keywords="دیجیتال باس منطق گیت" type="button">مدار منطقی</button>
+                <button class="btn-item-insert" data-cap="logic-sim" data-s="logicSim" data-keywords="دیجیتال باس زمان‌بندی گیت" type="button">زمان‌بندی دیجیتال</button>
+                <button class="btn-item-insert" data-cap="ladder" data-s="ladder" data-keywords="نردبانی کنترل صنعتی" type="button">شماتیک Ladder</button>
+                <button class="btn-item-insert" data-cap="ladder-sim" data-s="ladderSim" data-keywords="تایمر plc نردبانی" type="button">اجرای PLC</button>
+                <button class="btn-item-insert" data-cap="pcb" data-s="pcb" data-keywords="برد مدار چاپی کای‌کد kicad pcb مسیرکشی" type="button">مسیرکشی PCB</button>
+                <button class="btn-item-insert" data-cap="pid" data-s="pid" data-keywords="لوله کشی ابزار دقیق فرآیند pid" type="button">دیاگرام P&amp;ID</button>
+                <button class="btn-item-insert" data-cap="tikz-latex" data-s="tikzLatex" data-keywords="لاتک تک زی لاتک فارسی xepersian" type="button">TikZ با XeLaTeX</button>
+                <input id="spice-model-files" type="file" multiple hidden aria-label="فایل‌های مدل SPICE">
               </div>
             </div>
             <div class="ready-group">
@@ -2256,10 +2309,10 @@ const _SAFE_MATHML_TAGS = new Set([
 const _SAFE_HTML_TAGS = new Set([
   "div", "p", "span", "h1", "h2", "h3", "h4", "hr", "blockquote", "pre", "code",
   "strong", "em", "sup", "sub", "ul", "ol", "li", "table", "thead", "tbody",
-  "tr", "th", "td"
+  "tr", "th", "td", "button"
 ]);
 const _SAFE_HTML_ATTRS = new Set([
-  "class", "dir", "start", "data-line", "data-line-start", "data-line-end",
+  "class", "dir", "start", "type", "data-line", "data-line-start", "data-line-end",
   "data-tex", "data-has-mml", "data-math-mode"
 ]);
 const _SAFE_MATHML_ATTRS = new Set([
@@ -2406,6 +2459,14 @@ function resetLastFile(){
   if (btnOpen) btnOpen.style.display = "none";
 }
 
+function circuitBlock(tag, body) {
+  return "\n" + FENCE + tag + "\n" + body + "\n" + FENCE + "\n";
+}
+
+const SPICE_TRANSIENT = "V1 in 0 1\nR1 in out 1k\nC1 out 0 1u IC=0\n.tran 10u 5m uic\n.save v(in) v(out)";
+const LOGIC_EXAMPLE = "IN DATA[3:0], CLK\nY = AND(DATA[3], DATA[1])\nQ = DFF(Y, CLK)\nOUT Q";
+const LADDER_EXAMPLE = "L1 -- NO(Start) -- TON(T1, 20) -- N\nL1 -- NO(T1) -- COIL(Q) -- N";
+
 const SAMPLES = {
   math_inline: " \\( V_{dc} = \\frac{V_m}{\\pi} \\) ",
   math_display: "\n\\[ V_{dc} = \\frac{1}{2\\pi} \\int_{0}^{\\pi} (V_m \\sin\\theta - V_\\gamma) \\, d\\theta = \\frac{V_m - V_\\gamma}{\\pi} \\]\n",
@@ -2414,6 +2475,20 @@ const SAMPLES = {
   system: "\n\\[ v_o(t) = \\begin{cases} v_i(t) - V_\\gamma & v_i > V_\\gamma \\\\ 0 & \\text{otherwise} \\end{cases} \\]\n",
   circuit: "\n" + FENCE + "circuit\n\\begin{circuitikz}\n\\draw (0,0) to[sinsource, l=$v_i(t)$] (0,2.6) to[D, l=$D_1$] (3.6,2.6) to[R, l=$R_L=1\\text{k}\\Omega$, *-*] (3.6,0) -- (0,0);\n\\node[ground] at (0,0) {};\n\\end{circuitikz}\n" + FENCE + "\n",
   spice: "\n" + FENCE + "spice\nV1 1 0 SIN(0 10 1k)\nD1 1 2 1N4007\nRL 2 0 1k\n.tran 1m\n" + FENCE + "\n",
+  spiceSim: circuitBlock("spice-sim", SPICE_TRANSIENT),
+  logic: circuitBlock("logic", LOGIC_EXAMPLE),
+  logicSim: circuitBlock("logic-sim", LOGIC_EXAMPLE + "\nAT 0 DATA=0b1010, CLK=0\nAT 10 CLK=1\nRUN 20\nWATCH DATA, CLK, Y, Q"),
+  ladder: circuitBlock("ladder", LADDER_EXAMPLE),
+  ladderSim: circuitBlock("ladder-sim", LADDER_EXAMPLE + "\nSCAN 10\nAT 5 Start=1\nAT 55 Start=0\nRUN 70\nWATCH Start,T1,Q"),
+  pcb: circuitBlock("pcb", JSON.stringify({
+    title: "برد آزمایشی دو لایه", board: {width: 20, height: 14, grid: 0.5},
+    pads: [
+      {id: "A", at: [2, 7], layer: "F.Cu"}, {id: "B", at: [18, 7], layer: "B.Cu"},
+      {id: "C", at: [10, 2], layer: "F.Cu"}, {id: "D", at: [10, 12], layer: "F.Cu"}
+    ], nets: {SIGNAL: ["A", "B"], GND: ["C", "D"]}
+  }, null, 2)),
+  pid: circuitBlock("pid", "title: خط انتقال آب\nequipment TK1 tank at (0,0) : خوراک\nequipment P1 pump at (1,0) : پمپ\nequipment FV1 control-valve at (2,0)\ninstrument FT1 FT-101 at (2,1.3)\npipe TK1.out -> P1.in : آب\npipe P1.out -> FV1.in\nsignal FT1.bottom -- FV1.top"),
+  tikzLatex: circuitBlock("tikz-latex", "\\begin{tikzpicture}\n\\foreach \\i in {0,1,2} {\\fill (\\i,0) circle (0.08);}\n\\node at (1,1) {\\RL{مدار \\lr{RC}}};\n\\end{tikzpicture}"),
   plot2d: "\n" + FENCE + "plot2d\n\\begin{axis}[domain=0:6.28, xlabel={$t$}, ylabel={$v$}]\n\\addplot {5*sin(x)};\n\\addplot[red, dashed] {abs(5*sin(x)) - 0.7};\n\\end{axis}\n" + FENCE + "\n",
   plot3d: "\n" + FENCE + "plot3d\n{sin(sqrt(x^2 + y^2))}\n" + FENCE + "\n",
   mermaid: "\n" + FENCE + "mermaid\nAC_Source[منبع متناوب] --> Rectifier[یکسوساز پل دیودی] --> Filter[فیلتر خازنی] --> Load[بار خروجی]\n" + FENCE + "\n",
@@ -3205,6 +3280,82 @@ async function copyTextReliably(text){
   return false;
 }
 
+async function addSpiceModelFiles(files) {
+  if (!files.length) return;
+  if (files.length > 256 || Array.from(files).reduce((size, file) => size + file.size, 0) > 2000000) {
+    showToast("حجم فایل‌های مدل SPICE بیش از حد مجاز است.", true);
+    return;
+  }
+  const sources = Object.create(null);
+  const includes = [];
+  for (const file of files) {
+    const name = file.name;
+    if (name in sources || /["'\x00-\x1f]/.test(name)) {
+      showToast("نام فایل مدل SPICE تکراری یا نامعتبر است.", true);
+      return;
+    }
+    const contents = await file.text();
+    sources[name] = contents;
+    const section = /^\s*\.lib\s+(\w+)\s*$/im.exec(contents);
+    includes.push(section ? '.lib "' + name + '" ' + section[1] : '.include "' + name + '"');
+  }
+  const t = ed();
+  const selected = t.value.slice(t.selectionStart, t.selectionEnd).trim();
+  const netlist = includes.join("\n") + "\n" + (selected || SPICE_TRANSIENT);
+  insertAtCursor(circuitBlock("spice", JSON.stringify({netlist, files: sources}, null, 2)), "مدل SPICE");
+}
+
+async function showCircuitGraphic(button) {
+  const card = button.closest(".doc-visual-card");
+  const source = ed().value;
+  const line = getNodeStartLine(card);
+  button.disabled = true;
+  try {
+    const result = await api().render_circuit_preview(source, line);
+    if (!card.isConnected || source !== ed().value) return;
+    if (!result.success) throw new Error(result.error);
+    card.querySelector(".vc-graphic")?.remove();
+    const figure = el("div", "vc-graphic");
+    const img = document.createElement("img");
+    img.alt = "خروجی رندر مدار";
+    img.src = "data:image/png;base64," + result.png;
+    figure.appendChild(img);
+    if (result.warnings.length) {
+      const warnings = el("ul", "");
+      result.warnings.forEach(warning => warnings.appendChild(el("li", "", warning)));
+      figure.appendChild(warnings);
+    }
+    if (result.pcb) {
+      const save = el("button", "btn vc-save-pcb", "ذخیرهٔ برد KiCad");
+      save.type = "button";
+      save.addEventListener("click", async (event) => {
+        event.stopPropagation();
+        try {
+          if (!window.__MCW_PREVIEW && typeof api().save_pcb === "function") {
+            const response = await api().save_pcb(result.pcb);
+            if (response.success) showToast("فایل برد KiCad ذخیره شد.");
+            else if (!response.cancelled) showToast(response.error, true);
+          } else {
+            const link = document.createElement("a");
+            link.href = URL.createObjectURL(new Blob([result.pcb], {type: "text/plain;charset=utf-8"}));
+            link.download = "circuit.kicad_pcb";
+            link.click();
+            setTimeout(() => URL.revokeObjectURL(link.href), 5000);
+          }
+        } catch (error) {
+          showToast(error.message, true);
+        }
+      });
+      figure.appendChild(save);
+    }
+    card.appendChild(figure);
+  } catch (error) {
+    showToast(error.message, true);
+  } finally {
+    button.disabled = false;
+  }
+}
+
 document.addEventListener("DOMContentLoaded", () => {
   hydrateLocalUi();
   if (hasApi()) initBackend();
@@ -3242,7 +3393,9 @@ document.addEventListener("DOMContentLoaded", () => {
   $("ready-grid").addEventListener("click", (ev) => {
     const b = ev.target.closest("button[data-s]");
     if (!b || b.disabled) return;
-    insertAtCursor(SAMPLES[b.getAttribute("data-s")] || "", b.textContent.trim());
+    const sample = b.getAttribute("data-s");
+    if (sample === "spiceFiles") $("spice-model-files").click();
+    else insertAtCursor(SAMPLES[sample] || "", b.textContent.trim());
     readyWrap.classList.remove("open");
   });
 
@@ -3301,7 +3454,22 @@ document.addEventListener("DOMContentLoaded", () => {
     $("btn-sync-scroll").textContent = S.syncScroll ? "⇅ اسکرول هماهنگ: فعال" : "⇅ اسکرول هماهنگ: خاموش";
   });
 
+  $("spice-model-files").addEventListener("change", async (ev) => {
+    try {
+      await addSpiceModelFiles(ev.target.files);
+    } catch (error) {
+      showToast(error.message, true);
+    } finally {
+      ev.target.value = "";
+    }
+  });
+
   $("word-page").addEventListener("click", (ev) => {
+    const button = ev.target.closest(".vc-render");
+    if (button && hasApi() && typeof api().render_circuit_preview === "function") {
+      showCircuitGraphic(button);
+      return;
+    }
     const n = ev.target.closest("[data-line-start], [data-line]");
     if (!n) return;
     const line = getNodeStartLine(n);

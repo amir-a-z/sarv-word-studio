@@ -32,6 +32,7 @@ window.pywebview = { api: {
   check_fonts: function(n){ return _j('/api/check_fonts', {names: n}); },
   get_default_folder: function(){ return _j('/api/default_folder').then(function(r){ return r.path; }); },
   render_preview: function(c, f, force){ return _j('/api/preview', {content: c, font_fa: f, force: force}); },
+  render_circuit_preview: function(c, line){ return _j('/api/circuit-preview', {content: c, line: line}); },
   validate_document: function(c){ return _j('/api/validate', {content: c}); },
   check_target: function(f, n){ return _j('/api/check_target', {folder: f, filename: n}); },
   start_generation: function(p){ return _j('/api/start_generation', p); },
@@ -126,6 +127,9 @@ class Handler(BaseHTTPRequestHandler):
             self._json(API.check_fonts(body.get("names") or [])); return
         if path == "/api/preview":
             self._json(API.render_preview(body.get("content", ""), body.get("font_fa"), body.get("force") is True))
+            return
+        if path == "/api/circuit-preview":
+            self._json(API.render_circuit_preview(body.get("content", ""), body.get("line")))
             return
         if path == "/api/validate":
             self._json(API.validate_document(body.get("content", ""))); return
