@@ -72,6 +72,10 @@ class AdvancedSpiceTests(unittest.TestCase):
         self.assertEqual(len(set(map(frozenset, connections))), 4)
         self.assertTrue(all(connections))
 
+    def test_current_control_is_drawn_as_a_non_electrical_dependency(self):
+        diagram = parse_spice("V1 in 0 1\nVsen in load 0\nR1 load 0 1k\nF1 out 0 Vsen 2\nR2 out 0 1k")
+        self.assertTrue(any(w.no_junction and w.dashed and w.arrow_end for w in diagram.wires))
+
     def test_transient_validates_before_launch(self):
         with self.assertRaisesRegex(CircuitError, "گام"):
             CircuitEngine.simulate_spice("V1 a 0 1\n.tran 1n 1")

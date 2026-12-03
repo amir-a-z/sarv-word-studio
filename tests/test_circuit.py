@@ -318,7 +318,7 @@ class RenderTests(unittest.TestCase):
             self.assertTrue(result.warnings)
             self.assertTrue(result.png)
 
-    @unittest.skipUnless(circuit.pymupdf is not None, "Composite needs PyMuPDF")
+    @unittest.skipUnless(circuit.CircuitEngine.has_composite_backend(), "Composite needs Pillow")
     def test_one_item_grid_and_panel_warning(self):
         source = json.dumps({
             "layout": "grid",
@@ -363,7 +363,11 @@ class RenderTests(unittest.TestCase):
             self.assertTrue(any("unknownpart" in warning["error"] for warning in result["warnings"]))
             with ZipFile(output) as package:
                 self.assertIsNone(package.testzip())
-                self.assertEqual(sum(name.startswith("word/media/") for name in package.namelist()), 2)
+                media = [name for name in package.namelist() if name.startswith("word/media/")]
+                document_xml = package.read("word/document.xml")
+            self.assertEqual(sum(name.endswith(".png") for name in media), 2)
+            self.assertEqual(sum(name.endswith(".svg") for name in media), 2)
+            self.assertEqual(document_xml.count(b"svgBlip"), 2)
 
 
 if __name__ == "__main__":

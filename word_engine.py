@@ -29,7 +29,9 @@ API عمومی سازگار عقب‌رو 100%:
 
 from __future__ import annotations
 
+import base64
 import functools
+import hashlib
 import html as _html
 import io
 import os
@@ -48,11 +50,17 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 from docx import Document
 from docx.enum.table import WD_ALIGN_VERTICAL, WD_TABLE_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
+from docx.opc.packuri import PackURI
+from docx.opc.part import Part
 from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls, qn
 from docx.shared import Inches, Pt
+from lxml import etree
 
 _IMPORT_ERRORS: Dict[str, str] = {}
+_WORD_SVG_NS = "http://schemas.microsoft.com/office/drawing/2016/SVG/main"
+_WORD_SVG_EXTENSION = "{96DAC541-7B7A-43D3-8B79-37D633B846F1}"
 
 try:
     from engine_math import MathEngine
@@ -1060,7 +1068,7 @@ class WordDocumentBuilder:
         self.diagram_engine = diagram_engine if diagram_engine is not None else Diagram3DEngine
         self.font_fa = font_fa or "B Nazanin"
         self.allow_unsafe_python = bool(allow_unsafe_python)
-        self._fig_registry: Dict[str, Tuple[bytes, Optional[float], str]] = {}
+        self._fig_registry: Dict[str, Tuple[bytes, Optional[float], str, Optional[str]]] = {}
 
     def _setup_page_layout(self, doc: Document):
         for section in doc.sections:
@@ -1202,13 +1210,36 @@ class WordDocumentBuilder:
                                                     in_table_cell=in_table_cell)
         return current_p
 
-    def _insert_inline_picture(self, p, png_bytes: bytes, width_in: float, max_height_in: float = 3.8):
+    def _insert_inline_picture(self, p, png_bytes: bytes, width_in: float, max_height_in: float = 3.8,
+                               svg: Optional[str] = None):
         raw_bytes, dims = _validate_and_measure_image(png_bytes)
         width_in = max(0.4, float(width_in))
-        if dims is not None and dims[0] > 0 and (width_in * (dims[1] / float(dims[0])) > max_height_in):
-            p.add_run().add_picture(io.BytesIO(raw_bytes), height=Inches(max_height_in))
+        run = p.add_run()
+        if dims is not None and dims[0] > 0 and width_in * dims[1] / dims[0] > max_height_in:
+            picture = run.add_picture(io.BytesIO(raw_bytes), height=Inches(max_height_in))
         else:
-            p.add_run().add_picture(io.BytesIO(raw_bytes), width=Inches(width_in))
+            picture = run.add_picture(io.BytesIO(raw_bytes), width=Inches(width_in))
+        if svg:
+            self._attach_vector_picture(p.part, picture._inline, svg)
+
+    def _attach_vector_picture(self, document_part, inline, svg: str) -> None:
+        blob = svg.encode("utf-8")
+        name = PackURI("/word/media/sarv-" + hashlib.sha256(blob).hexdigest()[:24] + ".svg")
+        package = document_part.package
+        part = next((p for p in package.iter_parts() if p.partname == name), None)
+        if part is None:
+            part = Part(name, "image/svg+xml", blob, package)
+        rel = document_part.relate_to(part, RT.IMAGE)
+        blip = inline.graphic.graphicData.pic.blipFill.blip
+        extensions = blip.find(qn("a:extLst"))
+        if extensions is None:
+            extensions = OxmlElement("a:extLst")
+            blip.append(extensions)
+        extension = OxmlElement("a:ext")
+        extension.set("uri", _WORD_SVG_EXTENSION)
+        vector = etree.SubElement(extension, f"{{{_WORD_SVG_NS}}}svgBlip", nsmap={"asvg": _WORD_SVG_NS})
+        vector.set(qn("r:embed"), rel)
+        extensions.append(extension)
 
     def _tokenize_line_safe(self, line: str):
         if self.math_engine is not None and hasattr(self.math_engine, "tokenize_line"):
@@ -1311,7 +1342,7 @@ class WordDocumentBuilder:
                     if c_kind == "fig":
                         fid, w_str = c_val
                         if fid in self._fig_registry:
-                            png_b, reg_w, reg_cap = self._fig_registry[fid]
+                            png_b, reg_w, reg_cap, reg_svg = self._fig_registry[fid]
                             eff_w = _safe_width(w_str, reg_w or (cell_fig_width_in if in_table_cell else 4.5))
                             if in_table_cell:
                                 eff_w = min(eff_w or cell_fig_width_in, cell_fig_width_in)
@@ -1326,7 +1357,7 @@ class WordDocumentBuilder:
                             try:
                                 self._insert_inline_picture(
                                     fig_p, png_b, width_in=eff_w,
-                                    max_height_in=3.4 if in_table_cell else 7.2,
+                                    max_height_in=3.4 if in_table_cell else 7.2, svg=reg_svg,
                                 )
                                 if reg_cap and not in_table_cell:
                                     cap_p = container.add_paragraph()
@@ -1456,12 +1487,12 @@ class WordDocumentBuilder:
         )
 
     def _insert_centered_image(self, doc: Document, png_bytes: bytes, caption: str = "",
-                               width_in: float = 4.6, max_height_in: float = 7.4):
+                               width_in: float = 4.6, max_height_in: float = 7.4, svg: Optional[str] = None):
         p = doc.add_paragraph()
         p.alignment = WD_ALIGN_PARAGRAPH.CENTER
         p.paragraph_format.space_before = Pt(8)
         p.paragraph_format.space_after = Pt(4)
-        self._insert_inline_picture(p, png_bytes, width_in=width_in, max_height_in=max_height_in)
+        self._insert_inline_picture(p, png_bytes, width_in=width_in, max_height_in=max_height_in, svg=svg)
         if caption:
             cp = doc.add_paragraph()
             set_paragraph_rtl(cp, align=WD_ALIGN_PARAGRAPH.CENTER)
@@ -1479,26 +1510,25 @@ class WordDocumentBuilder:
             return block.tag != "axis" and "\\begin{axis}" not in block.body and "\\addplot" not in block.body
         return False
 
-    def _render_visual_block(self, block: ParsedBlock, warnings: list) -> Tuple[bytes, float]:
-        is_circ = self._is_circuit_block(block)
+    def _render_circuit_result(self, block: ParsedBlock, dpi: int):
         tag = block.tag
-        if is_circ and tag in {"tikz", "tikzpicture"}:
+        if tag in {"tikz", "tikzpicture"}:
             has_circuit_symbols = _CIRCUIT_BODY_RE.search(block.body) or _CIRCUIT_TO_COMP_RE.search(block.body)
             tag = "circuitikz" if has_circuit_symbols else "tikz-latex"
+        return self.circuit_engine.render_result(block.body, tag=tag, dpi=dpi, strict=True,
+                                                 allow_unsafe_python=self.allow_unsafe_python)
 
-        if is_circ:
+    def _render_visual_block(self, block: ParsedBlock, warnings: list) -> Tuple[bytes, float, Optional[str]]:
+        if self._is_circuit_block(block):
             if self.circuit_engine is None:
                 raise RuntimeError("موتور مدار (engine_circuit.py) در دسترس نیست.")
             if hasattr(self.circuit_engine, "render_result"):
-                res = self.circuit_engine.render_result(
-                    block.body, tag=tag, dpi=160, strict=True,
-                    allow_unsafe_python=self.allow_unsafe_python,
-                )
+                res = self._render_circuit_result(block, dpi=160)
                 for w in (getattr(res, "warnings", None) or []):
                     warnings.append({"type": f"Circuit ({block.tag})", "line": block.line_start,
                                      "source": block.body[:60], "error": str(w)})
-                return res.png, (block.width_in or 4.6)
-            return self.circuit_engine.render_any_circuit(block.body), (block.width_in or 4.6)
+                return res.png, (block.width_in or 4.6), getattr(res, "svg", None)
+            return self.circuit_engine.render_any_circuit(block.body), (block.width_in or 4.6), None
 
         if self.diagram_engine is None:
             raise RuntimeError("موتور نمودار (engine_plots_3d.py) در دسترس نیست.")
@@ -1510,8 +1540,8 @@ class WordDocumentBuilder:
             for w in (getattr(res, "warnings", None) or []):
                 warnings.append({"type": f"Plot ({block.tag})", "line": block.line_start,
                                  "source": block.body[:60], "error": str(w)})
-            return res.png, (block.width_in or 4.8)
-        return self.diagram_engine.render_any_plot_or_3d(block.body, block_tag=block.tag), (block.width_in or 4.8)
+            return res.png, (block.width_in or 4.8), getattr(res, "svg", None)
+        return self.diagram_engine.render_any_plot_or_3d(block.body, block_tag=block.tag), (block.width_in or 4.8), None
 
     # ---- Line-by-Line Prose Processor ----
 
@@ -1877,8 +1907,8 @@ class WordDocumentBuilder:
                     self._is_circuit_block(blk) or blk.tag in _PLOT_FENCE_TAGS or blk.kind == "tikz"
                 ):
                     try:
-                        png_bytes, w_in = self._render_visual_block(blk, warnings)
-                        self._fig_registry[blk.fig_id] = (png_bytes, blk.width_in or w_in, blk.caption)
+                        png_bytes, w_in, vector = self._render_visual_block(blk, warnings)
+                        self._fig_registry[blk.fig_id] = (png_bytes, blk.width_in or w_in, blk.caption, vector)
                     except Exception as e:
                         errors.append({
                             "type": f"Figure ({blk.fig_id})", "line": blk.line_start,
@@ -1932,8 +1962,8 @@ class WordDocumentBuilder:
                         continue
 
                     if self._is_circuit_block(block) or block.tag in _PLOT_FENCE_TAGS or block.kind == "tikz":
-                        png_bytes, w_in = self._render_visual_block(block, warnings)
-                        self._insert_centered_image(doc, png_bytes, caption=block.caption, width_in=w_in)
+                        png_bytes, w_in, vector = self._render_visual_block(block, warnings)
+                        self._insert_centered_image(doc, png_bytes, caption=block.caption, width_in=w_in, svg=vector)
                         stats["images"] += 1
                         continue
 
@@ -2096,6 +2126,7 @@ def get_capabilities() -> dict:
             "wiring": {"supported": circuit},
             "svg": {"supported": circuit},
             "pid": {"supported": circuit},
+            "tikz-latex": {"supported": circuit},
             "pcb": {"supported": circuit},
             "blockdiag": {"supported": circuit},
             "composite": {"supported": composite},
@@ -2446,6 +2477,21 @@ def _preview_plain_md(text: str) -> str:
     return "".join(out)
 
 
+def render_circuit_preview(content: str, line: int) -> dict:
+    """Render one selected editor block through the same circuit backend as Word."""
+    builder = WordDocumentBuilder()
+    if builder.circuit_engine is None:
+        raise RuntimeError("موتور مدار در دسترس نیست")
+    block = next((b for b in parse_document_blocks(content)
+                  if b.line_start == line and builder._is_circuit_block(b)), None)
+    if block is None:
+        raise ValueError("بلوک مدار در این خط یافت نشد")
+    result = builder._render_circuit_result(block, dpi=108)
+    board = result.meta.get("board")
+    return {"success": True, "png": base64.b64encode(result.png).decode("ascii"),
+            "warnings": result.warnings, "pcb": board.kicad() if board else ""}
+
+
 def render_preview_html(content: str, font_fa: str = "B Nazanin") -> dict:
     """پیش‌نمایش همگام با Word، بدون <style> و کاملاً escape شده."""
     text = content or ""
@@ -2466,6 +2512,8 @@ def render_preview_html(content: str, font_fa: str = "B Nazanin") -> dict:
     badge_colors = {
         "circuit": "#0072b2", "circuitikz": "#0072b2", "spice": "#0f766e", "blockdiag": "#4f46e5",
         "logic": "#7c3aed", "ladder": "#b45309", "phasor": "#d55e00",
+        "spice-sim": "#0f766e", "logic-sim": "#7c3aed", "ladder-sim": "#b45309",
+        "pcb": "#166534", "pid": "#1d4ed8",
         "wiring": "#0891b2", "svg": "#009e73", "tikz-latex": "#1d4ed8",
         "plot2d": "#2563eb", "plot-polar": "#cc79a7", "plot-multi": "#0072b2",
         "plot-oblique": "#0f766e", "plot3d": "#9333ea", "plot3d-implicit": "#7c3aed",
@@ -2488,10 +2536,12 @@ def render_preview_html(content: str, font_fa: str = "B Nazanin") -> dict:
             tag_lbl = blk.tag or blk.kind
             col = badge_colors.get(tag_lbl, "#475569")
             id_suffix = f" #{_html.escape(blk.fig_id)}" if blk.fig_id else ""
+            render_button = ('<button class="btn vc-render" type="button">نمایش شکل</button>'
+                             if WordDocumentBuilder._is_circuit_block(blk) else "")
             parts.append(
                 f'<div class="doc-visual-card" style="--badge:{col}" data-line="{ls}" data-line-start="{ls}" data-line-end="{le}">'
                 f'<div class="vc-head"><span class="vc-badge">{_html.escape(tag_lbl)}{id_suffix}</span>'
-                f'<span class="vc-meta">خطوط {ls} تا {le}</span></div>'
+                f'<span class="vc-meta">خطوط {ls} تا {le}</span>{render_button}</div>'
                 f'<pre class="vc-code" dir="ltr">{_html.escape(blk.body)}</pre></div>'
             )
             continue

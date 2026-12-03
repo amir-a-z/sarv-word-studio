@@ -24,6 +24,7 @@ import heapq
 from itertools import combinations
 import html
 import importlib
+import io
 import json
 import logging
 import math
@@ -46,6 +47,7 @@ from circuit_spice import expand_spice, load_spice, node_key, simulate_spice, sp
 __version__ = "4.0.0"
 __all__ = [
     "CircuitEngine",
+    "compile_tikz_pdf",
     "simulate_spice",
     "CIRCUIT_FENCE_TAGS",
     "CircuitError",
@@ -85,6 +87,7 @@ def _try_import(*names: str):
 
 pymupdf = _try_import("pymupdf", "fitz")
 resvg_py = _try_import("resvg_py")
+_pillow_image = _try_import("PIL.Image")
 cairosvg = _try_import("cairosvg")
 _ar_shaper = _try_import("arabic_reshaper")
 _bidi_algo = _try_import("bidi.algorithm")
@@ -120,7 +123,7 @@ def _check_raster_size(width: float, height: float) -> None:
         raise RasterizationError(f"ابعاد تصویر خارج از محدودهٔ خروجی PNG است: {width:.0f} × {height:.0f}")
 
 
-def _svg_viewport(svg: str, dpi: float) -> str:
+def _svg_viewport(svg: str, dpi: Optional[float]) -> str:
     """Normalize absolute canvas units, and check its raster size before converting."""
     if len(svg) > _MAX_SVG_CHARS:
         raise RasterizationError("اندازهٔ SVG بیش از حد مجاز است")
@@ -159,8 +162,9 @@ def _svg_viewport(svg: str, dpi: float) -> str:
         w = vb_w if h is None or not box else h * (vb_w / vb_h)
     if h is None:
         h = vb_h if not box else w * (vb_h / vb_w)
-    scale = dpi / 72
-    _check_raster_size(w * scale, h * scale)
+    if dpi is not None:
+        scale = dpi / 72
+        _check_raster_size(w * scale, h * scale)
 
     # Keep the SVG point-based convention used by generated diagrams across all converters.
     attrs = _SVG_DIMS_RE.sub("", opening[4:-2] if opening.endswith("/>") else opening[4:-1])
@@ -270,10 +274,24 @@ def _inject_persian_font_if_needed(svg_str: str) -> str:
     return svg_str[:match.end()] + style_blk + svg_str[match.end():]
 
 
+def _outline_persian(svg: str) -> str:
+    if not has_rtl(svg):
+        return svg
+    path = _find_persian_font_path()
+    if path is None:
+        return svg
+    try:
+        from circuit_text import outline_persian_labels
+
+        return outline_persian_labels(svg, path, has_rtl)
+    except (ImportError, OSError, ET.ParseError):
+        return svg
+
+
 def svg_to_png(svg_str: str, dpi: int = 150) -> bytes:
     """تبدیل SVG به PNG با کیفیت واقعی DPI و اولویت‌دهی فونت فارسی."""
     dpi = _number(dpi, "DPI", positive=True)
-    svg_ready = _inject_persian_font_if_needed(_svg_viewport(svg_str, dpi))
+    svg_ready = _inject_persian_font_if_needed(_outline_persian(_svg_viewport(svg_str, dpi)))
     zoom = dpi / 72.0
     errs: List[str] = []
 
@@ -4296,6 +4314,14 @@ def _compile_logic(text: str, watch: Sequence[str] = ()) -> _LogicNetlist:
 
     for rec in parsed_stmts:
         _logic_ports(rec)
+        if rec["fname"] == "PACK" and rec["outs"][0] not in buses:
+            width = sum(len(buses[token]) if token in buses else
+                        (len(token) - 2 if re.fullmatch(r"0b[01xz]+", token, re.I) else 1)
+                        for _, token in rec["pin_args"])
+            if not 1 <= width <= 64:
+                raise CircuitError("PACK باید ۱ تا ۶۴ بیت خروجی داشته باشد")
+            if width > 1:
+                buses[rec["outs"][0]] = tuple(range(width))
         for signal, pin in zip(rec["outs"], rec["output_pins"]):
             if signal in buses:
                 alternate = f"{rec['id']}.{pin.lower()}"
@@ -4834,9 +4860,18 @@ def parse_spice(netlist: str, *, model_files: Optional[Dict[str, str]] = None) -
                           size=10.5, fill="#1e3a8a", pinned=True)
     sch.extra_svg.extend(magnetic.body)
     for _, dependent, control in current_controls:
-        c = comp_by_u[dependent]
+        c, sense = comp_by_u[dependent], comp_by_u[control]
         x, y = pos[c.cid]
-        sense = comp_by_u[control]
+        sense_x, sense_y = pos[sense.cid]
+        sign = 1 if x >= sense_x else -1
+        a = (sense.bbox[2] + 3 if sign > 0 else sense.bbox[0] - 3, sense_y)
+        b = (c.bbox[0] - 3 if sign > 0 else c.bbox[2] + 3, y)
+        if a == b:
+            continue
+        bodies = [comp.bbox for comp in sch.comps if comp is not sense and comp is not c]
+        route = orthogonal_route(a, b, bodies, clearance=4.0)
+        if route:
+            sch.add_wire(route, no_junction=True, dashed=True, arrow_end=True, sw=1.35, color="#1e3a8a")
         sch.add_label((x, c.bbox[3] + 30.0), f"I({sense.cid}) → {c.cid}",
                       size=10.5, fill="#1e3a8a", pinned=True)
 
@@ -5731,102 +5766,175 @@ _DANGEROUS_TEX_CMDS = re.compile(
 )
 
 
-def _render_tikz_latex_with_info(
-    tex_code: str,
-    dpi: int = 200,
-    timeout: int = 25,
-    allow_fallback: bool = True,
-) -> Tuple[bytes, List[str]]:
-    """Compile a TikZ document with shell escape disabled, or try the local parser."""
+_ADVANCED_TIKZ = re.compile(
+    r"\\(?:foreach|tikzset|usetikzlibrary|def|gdef|newcommand|renewcommand|pgf\w+|matrix|tikz)\b"
+    r"|\\begin\{(?:scope|matrix|axis|pgfonlayer)\}|\$\(|\b(?:decoration|pattern|path picture)\s*="
+)
+
+
+def compile_tikz_pdf(tex_code: str, timeout: int = 25) -> bytes:
+    """Compile a standalone diagram with TeX and return its PDF."""
     text = (tex_code or "").strip()
     if not text:
         raise CircuitError("کد TikZ/LaTeX خالی است")
     if _DANGEROUS_TEX_CMDS.search(text):
         raise SecurityError("دستور LaTeX خارج از محدودهٔ رندر مسدود شد")
-
-    dpi = _number(dpi, "DPI", positive=True)
     timeout = _number(timeout, "زمان کامپایل", positive=True)
-    warning = ""
     needs_persian = has_rtl(text)
     compiler = shutil.which("xelatex") or (None if needs_persian else shutil.which("pdflatex"))
     if compiler is None:
-        warning = "کامپایلر XeLaTeX برای متن فارسی یافت نشد" if needs_persian else "کامپایلر XeLaTeX/pdfLaTeX یافت نشد"
-    elif pymupdf is None:
-        warning = "تبدیل PDF تولیدشده توسط LaTeX به PyMuPDF نیاز دارد"
-    else:
-        body = text
-        if not re.search(r"\\documentclass\b", body):
-            if not re.search(r"\\begin\{(?:circuitikz|tikzpicture)\}", body):
-                body = "\\begin{tikzpicture}\n" + body + "\n\\end{tikzpicture}"
-            fa_preamble = ""
-            if needs_persian:
-                font = _find_persian_font_path()
-                selected = (f"\\settextfont[Path={{{font.parent.as_posix()}/}}]{{{font.name}}}\n"
-                            if font is not None else "\\settextfont{Tahoma}\n")
-                fa_preamble = "\\usepackage{xepersian}\n" + selected
-            body = (
-                "\\documentclass[border=6pt]{standalone}\n"
-                "\\usepackage{tikz}\n"
-                "\\usepackage{circuitikz}\n"
-                "\\usepackage{pgfplots}\n"
-                "\\pgfplotsset{compat=1.18}\n"
-                "\\usetikzlibrary{arrows.meta,positioning,decorations.pathreplacing,calc,shapes.geometric,patterns}\n"
-                f"{fa_preamble}"
-                "\\begin{document}\n"
-                f"{body}\n"
-                "\\end{document}\n"
+        raise CircuitError("کامپایلر XeLaTeX برای متن فارسی یافت نشد" if needs_persian
+                           else "کامپایلر XeLaTeX/pdfLaTeX یافت نشد")
+    if not re.search(r"\\documentclass\b", text):
+        preamble = []
+        while m := re.match(r"^\\(?:usepackage|usetikzlibrary|usepgfplotslibrary)\s*(?:\[[^\]]*\])?\s*\{[^}]+\}\s*", text):
+            preamble.append(m[0])
+            text = text[m.end():]
+        if not re.search(r"\\begin\{(?:circuitikz|tikzpicture)\}|\\tikz\b", text):
+            text = "\\begin{tikzpicture}\n" + text + "\n\\end{tikzpicture}"
+        fa_preamble = ""
+        if needs_persian:
+            font = _find_persian_font_path()
+            selected = (
+                f"\\settextfont[Path={{{font.parent.as_posix()}/}}]{{{font.name}}}\n"
+                if font is not None else "\\settextfont{Tahoma}\n"
             )
-        try:
-            with tempfile.TemporaryDirectory(prefix="sarv_tikz_") as td:
-                directory = Path(td)
-                (directory / "diagram.tex").write_text(body, encoding="utf-8")
-                pdf = directory / "diagram.pdf"
-                proc = subprocess.run(
-                    [compiler, "-interaction=nonstopmode", "-halt-on-error", "-no-shell-escape", "diagram.tex"],
-                    env={**os.environ, "openin_any": "p", "openout_any": "p"},
-                    cwd=td, capture_output=True, timeout=timeout,
-                )
-                if proc.returncode != 0 or not pdf.is_file():
-                    output = (proc.stdout + proc.stderr).decode("utf-8", "replace")
-                    error = next((line for line in output.splitlines() if line.startswith("!")), "")
-                    raise CircuitError(error[:280] if error else f"کد خروج کامپایلر: {proc.returncode}")
-                with pymupdf.open(str(pdf)) as doc:
-                    if len(doc) != 1:
-                        raise CircuitError("خروجی TikZ باید PDF تک‌صفحه‌ای باشد")
-                    page = doc[0]
-                    zoom = dpi / 72
-                    _check_raster_size(page.rect.width * zoom, page.rect.height * zoom)
-                    data = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False).tobytes("png")
-                _png_size(data)
-                return data, []
-        except subprocess.TimeoutExpired:
-            warning = f"کامپایل {Path(compiler).name} در زمان تعیین‌شده به پایان نرسید"
-        except (OSError, RuntimeError, ValueError) as exc:
-            warning = f"کامپایل یا تبدیل {Path(compiler).name} ناموفق بود: {exc}"
+            fa_preamble = "\\usepackage{xepersian}\n" + selected
+        text = (
+            "\\documentclass[border=6pt]{standalone}\n"
+            "\\usepackage{tikz}\n"
+            "\\usepackage{circuitikz}\n"
+            "\\usepackage{pgfplots}\n"
+            "\\pgfplotsset{compat=1.18}\n"
+            "\\usetikzlibrary{arrows.meta,positioning,decorations.pathreplacing,calc,shapes.geometric,patterns}\n"
+            + "".join(preamble) + "\n" + fa_preamble
+            + "\\begin{document}\n" + text + "\n\\end{document}\n"
+        )
+    try:
+        with tempfile.TemporaryDirectory(prefix="sarv_tikz_") as folder:
+            directory = Path(folder)
+            (directory / "diagram.tex").write_text(text, encoding="utf-8")
+            pdf = directory / "diagram.pdf"
+            proc = subprocess.run(
+                [compiler, "-interaction=nonstopmode", "-halt-on-error", "-no-shell-escape", "diagram.tex"],
+                env={**os.environ, "openin_any": "p", "openout_any": "p"},
+                cwd=directory, capture_output=True, timeout=timeout,
+            )
+            if proc.returncode or not pdf.is_file():
+                output = (proc.stdout + proc.stderr).decode("utf-8", "replace")
+                detail = next((line for line in output.splitlines() if line.startswith("!")), "")
+                raise CircuitError(f"کامپایل {Path(compiler).name} ناموفق بود: {detail[:280] or proc.returncode}")
+            if pdf.stat().st_size > 32_000_000:
+                raise CircuitError("حجم PDF کامپایل‌شده بیش از حد مجاز است")
+            return pdf.read_bytes()
+    except subprocess.TimeoutExpired as exc:
+        raise CircuitError(f"کامپایل {Path(compiler).name} در زمان تعیین‌شده به پایان نرسید") from exc
+    except OSError as exc:
+        raise CircuitError(f"اجرای {Path(compiler).name} ناموفق بود: {exc}") from exc
 
-    if not allow_fallback:
+
+def _tikz_pdf_graphic(pdf: bytes, dpi: float) -> Tuple[bytes, Optional[str]]:
+    zoom = dpi / 72
+    if pymupdf is not None:
+        with pymupdf.open(stream=pdf, filetype="pdf") as doc:
+            if len(doc) != 1:
+                raise CircuitError("خروجی TikZ باید PDF تک‌صفحه‌ای باشد")
+            page = doc[0]
+            _check_raster_size(page.rect.width * zoom, page.rect.height * zoom)
+            png = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False).tobytes("png")
+            _png_size(png)
+            svg = sanitize_svg(page.get_svg_image(text_as_path=True))
+            return png, svg
+    info_tool, png_tool, svg_tool = (shutil.which(cmd) for cmd in ("pdfinfo", "pdftoppm", "pdftocairo"))
+    if not info_tool or not png_tool:
+        raise RasterizationError("تبدیل PDF تولیدشده به PyMuPDF یا ابزارهای Poppler نیاز دارد")
+    try:
+        with tempfile.TemporaryDirectory(prefix="sarv_pdf_") as folder:
+            root = Path(folder)
+            document = root / "diagram.pdf"
+            document.write_bytes(pdf)
+            env = {**os.environ, "LC_ALL": "C"}
+            info = subprocess.run([info_tool, str(document)], capture_output=True, check=True, env=env, timeout=15)
+            properties = info.stdout.decode("utf-8", "replace")
+            pages = re.search(r"(?m)^Pages:\s*(\d+)", properties)
+            size = re.search(r"(?m)^Page size:\s*([\d.]+)\s+x\s+([\d.]+)\s+pts", properties)
+            if pages is None or pages[1] != "1" or size is None:
+                raise CircuitError("خروجی TikZ باید PDF تک‌صفحه‌ای باشد")
+            _check_raster_size(float(size[1]) * zoom, float(size[2]) * zoom)
+            subprocess.run([png_tool, "-png", "-singlefile", "-r", str(dpi), str(document), str(root / "image")],
+                           capture_output=True, check=True, env=env, timeout=20)
+            data = (root / "image.png").read_bytes()
+            _png_size(data)
+            svg = None
+            if svg_tool:
+                try:
+                    output = root / "image.svg"
+                    subprocess.run([svg_tool, "-svg", str(document), str(output)],
+                                   capture_output=True, check=True, env=env, timeout=20)
+                    svg = sanitize_svg(output.read_text(encoding="utf-8"))
+                except (OSError, subprocess.SubprocessError, CircuitError):
+                    logger.debug("Poppler SVG conversion failed", exc_info=True)
+            return data, svg
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RasterizationError(f"تبدیل PDF با Poppler ناموفق بود: {exc}") from exc
+
+
+def _render_tikz_latex_with_info(tex_code: str, dpi: int = 200, timeout: int = 25,
+                                allow_fallback: bool = True) -> Tuple[bytes, List[str], Optional[str]]:
+    dpi = _number(dpi, "DPI", positive=True)
+    try:
+        png, svg = _tikz_pdf_graphic(compile_tikz_pdf(tex_code, timeout), dpi)
+        return png, [], svg
+    except SecurityError:
+        raise
+    except (RuntimeError, ValueError) as exc:
+        if not allow_fallback:
+            raise
+        warning = str(exc)
+    if _ADVANCED_TIKZ.search(tex_code or ""):
         raise CircuitError(warning)
     try:
-        sch = parse_circuitikz(text)
-        return render_schematic(sch, dpi=dpi), [warning + "؛ رندرر داخلی استفاده شد.", *sch.notes]
+        sch = parse_circuitikz(tex_code)
+        svg = _outline_persian(schematic_to_svg(sch))
+        return svg_to_png(svg, dpi), [warning + "؛ رندرر داخلی استفاده شد.", *sch.notes], svg
     except CircuitError as exc:
         raise CircuitError(f"{warning}؛ رندر داخلی نیز ناموفق بود: {exc}") from exc
 
 
 def render_tikz_latex(tex_code: str, dpi: int = 200, timeout: int = 25, allow_fallback: bool = True) -> bytes:
-    data, _ = _render_tikz_latex_with_info(tex_code, dpi=dpi, timeout=timeout, allow_fallback=allow_fallback)
+    data, _, _ = _render_tikz_latex_with_info(tex_code, dpi=dpi, timeout=timeout, allow_fallback=allow_fallback)
     return data
 
 
 # ----------------------------------------------------------------------------
 # ۲۰. پنل ترکیبی (Composite — پشتیبانی از JSON منعطف و DSL متنی + کپشن فارسی)
 # ----------------------------------------------------------------------------
-def _caption_png(text: str, width_px: int, dpi: int) -> bytes:
-    w_pt = width_px * 72.0 / dpi
+def _caption_svg(text: str, width_pt: float) -> str:
     h_pt = max(28.0, _estimate_label_size(text, 11.5)[1] + 5)
-    s = Svg(w_pt, h_pt)
-    s.text(w_pt / 2.0, h_pt / 2 + 3, text, size=11.5, fill="#1e293b")
-    return svg_to_png(s.finish(), dpi)
+    canvas = Svg(width_pt, h_pt)
+    canvas.text(width_pt / 2.0, h_pt / 2 + 3, text, size=11.5, fill="#1e293b")
+    return _outline_persian(canvas.finish())
+
+
+def _embedded_panel(svg: str, index: str, x: int, y: int, width: int, height: int) -> str:
+    root = ET.fromstring(svg)
+    if "viewBox" not in root.attrib:
+        opening = _SVG_OPEN_RE.search(_svg_viewport(svg, None))[0]
+        tags = ET.fromstring(opening if opening.endswith("/>") else opening + "</svg>")
+        root.set("viewBox", f"0 0 {tags.get('width')} {tags.get('height')}")
+    ids = {node.get("id"): f"{index}_{node.get('id')}" for node in root.iter() if node.get("id")}
+    for node in root.iter():
+        node.tag = node.tag.rsplit("}", 1)[-1]
+        if node.get("id"):
+            node.set("id", ids[node.get("id")])
+        for attr, value in list(node.attrib.items()):
+            if attr in {"href", f"{{{_XLINK_NS}}}href"} and value.startswith("#") and value[1:] in ids:
+                node.set(attr, "#" + ids[value[1:]])
+            elif "url(" in value:
+                node.set(attr, re.sub(r"url\(\s*['\"]?#([^)'\" ]+)['\"]?\s*\)",
+                                      lambda m: f"url(#{ids.get(m[1], m[1])})", value))
+    root.attrib.update(x=str(x), y=str(y), width=str(width), height=str(height))
+    return ET.tostring(root, encoding="unicode")
 
 
 def _parse_composite_text(raw: str) -> Dict[str, Any]:
@@ -5859,11 +5967,11 @@ def _parse_composite_text(raw: str) -> Dict[str, Any]:
 
 
 def _render_composite_with_info(code: str, dpi: int, allow_unsafe_python: bool,
-                                depth: int) -> Tuple[bytes, List[str]]:
+                                depth: int) -> Tuple[bytes, List[str], Optional[str]]:
     if depth >= 5:
         raise CircuitError("عمق پنل‌های تودرتوی composite بیش از حد مجاز است")
-    if pymupdf is None:
-        raise RasterizationError("رندر پنل ترکیبی نیازمند PyMuPDF است")
+    if _pillow_image is None:
+        raise RasterizationError("رندر پنل ترکیبی به Pillow نیاز دارد")
     raw = (code or "").strip()
     spec = _loads_tolerant_json(raw) if raw.startswith("{") else _parse_composite_text(raw)
     items = _records(spec, "items")
@@ -5875,7 +5983,7 @@ def _render_composite_with_info(code: str, dpi: int, allow_unsafe_python: bool,
         "plot-polar", "polar", "plot-multi", "multi", "plot-oblique", "oblique",
         "mermaid", "flowchart", "fsm", "dot",
     }
-    pngs: List[Tuple[bytes, str]] = []
+    panels: List[Tuple[bytes, Optional[str], str, int, int]] = []
     warnings: List[str] = []
     input_pixels = 0
     for idx, it in enumerate(items, 1):
@@ -5897,57 +6005,70 @@ def _render_composite_with_info(code: str, dpi: int, allow_unsafe_python: bool,
         input_pixels += w * h
         if input_pixels > _MAX_RASTER_PIXELS:
             raise RasterizationError("مجموع اندازهٔ پنل‌های composite بیش از حد مجاز است")
-        pngs.append((res.png, cap))
+        panels.append((res.png, getattr(res, "svg", None), cap, w, h))
         warnings.extend(f"پنل {idx} ({tag}): {message}" for message in res.warnings)
 
     layout = str(spec.get("layout", "row")).lower()
     if layout not in {"row", "col", "grid"}:
         raise CircuitError(f"چیدمان «{layout}» در composite نامعتبر است")
-    pixmaps = [pymupdf.Pixmap(p) for p, _ in pngs]
     gap = 18
-    cols = 1 if layout == "col" else (min(2, len(pixmaps)) if layout == "grid" else len(pixmaps))
-    rows = math.ceil(len(pixmaps) / cols)
-    cap_sizes = [_estimate_label_size(cap, 11.5) if cap else (0, 0) for _, cap in pngs]
-    colw = [max(max(pixmaps[i].width, math.ceil((cap_sizes[i][0] + 12) * dpi / 72))
-                for i in range(c, len(pixmaps), cols)) for c in range(cols)]
-    rowh = [max(pixmaps[i].height + (math.ceil(max(28, cap_sizes[i][1] + 5) * dpi / 72) + 6
-                                    if pngs[i][1] else 0)
-                for i in range(r * cols, min((r + 1) * cols, len(pixmaps)))) for r in range(rows)]
-    W = sum(colw) + gap * (cols + 1)
-    H = sum(rowh) + gap * (rows + 1)
-    _check_raster_size(W, H)
+    cols = 1 if layout == "col" else (min(2, len(panels)) if layout == "grid" else len(panels))
+    rows = math.ceil(len(panels) / cols)
+    scale = dpi / 72
+    cap_sizes = [_estimate_label_size(cap, 11.5) if cap else (0, 0) for _, _, cap, _, _ in panels]
+    colw = [max(max(panels[i][3], math.ceil((cap_sizes[i][0] + 12) * scale))
+                for i in range(c, len(panels), cols)) for c in range(cols)]
+    rowh = [max(panels[i][4] + (math.ceil(max(28, cap_sizes[i][1] + 5) * scale) + 6
+                               if panels[i][2] else 0)
+                for i in range(r * cols, min((r + 1) * cols, len(panels)))) for r in range(rows)]
+    width, height = sum(colw) + gap * (cols + 1), sum(rowh) + gap * (rows + 1)
+    _check_raster_size(width, height)
+    canvas = _pillow_image.new("RGB", (width, height), "white")
+    vector_panels = [] if any(panel[1] for panel in panels) else None
 
-    doc = pymupdf.open()
-    try:
-        page = doc.new_page(width=W, height=H)
-        page.draw_rect(pymupdf.Rect(0, 0, W, H), color=None, fill=(1, 1, 1))
-        y = gap
-        for r in range(rows):
-            x = gap
-            for c in range(cols):
-                idx = r * cols + c
-                if idx >= len(pixmaps):
-                    break
-                pm = pixmaps[idx]
-                px = x + (colw[c] - pm.width) / 2.0
-                page.insert_image(pymupdf.Rect(px, y, px + pm.width, y + pm.height), pixmap=pm)
-                cap_txt = pngs[idx][1]
-                if cap_txt:
-                    cpm = pymupdf.Pixmap(_caption_png(cap_txt, colw[c], dpi))
-                    cpx = x + (colw[c] - cpm.width) / 2.0
-                    cpy = y + pm.height + 2
-                    page.insert_image(pymupdf.Rect(cpx, cpy, cpx + cpm.width, cpy + cpm.height), pixmap=cpm)
-                x += colw[c] + gap
-            y += rowh[r] + gap
-        data = page.get_pixmap(matrix=pymupdf.Matrix(1, 1), alpha=False).tobytes("png")
-    finally:
-        doc.close()
-    _png_size(data)
-    return data, warnings
+    def paste(png: bytes, x: int, y: int, w: int, h: int, vector: Optional[str], ident: str) -> None:
+        with _pillow_image.open(io.BytesIO(png)) as image:
+            rgba = image.convert("RGBA")
+            canvas.paste(rgba, (x, y), rgba)
+        if vector_panels is not None:
+            if vector:
+                vector_panels.append(_embedded_panel(vector, ident, x, y, w, h))
+            else:
+                value = base64.b64encode(png).decode("ascii")
+                vector_panels.append(f'<image x="{x}" y="{y}" width="{w}" height="{h}" '
+                                     f'href="data:image/png;base64,{value}"/>')
+
+    y = gap
+    for r in range(rows):
+        x = gap
+        for c in range(cols):
+            i = r * cols + c
+            if i >= len(panels):
+                break
+            png, vector, caption, w, h = panels[i]
+            paste(png, x + (colw[c] - w) // 2, y, w, h, vector, f"panel{i}")
+            if caption:
+                cap_svg = _caption_svg(caption, colw[c] / scale)
+                cap_png = svg_to_png(cap_svg, dpi)
+                cw, ch = _png_size(cap_png)
+                paste(cap_png, x + (colw[c] - cw) // 2, y + h + 2, cw, ch, cap_svg, f"caption{i}")
+            x += colw[c] + gap
+        y += rowh[r] + gap
+    output = io.BytesIO()
+    canvas.save(output, format="PNG")
+    svg = None
+    if vector_panels is not None:
+        svg = (f'<svg xmlns="{_SVG_NS}" width="{width / scale:.4f}" height="{height / scale:.4f}" '
+               f'viewBox="0 0 {width} {height}"><rect width="{width}" height="{height}" fill="#ffffff"/>'
+               + "".join(vector_panels) + "</svg>")
+        if len(svg) > _MAX_SVG_CHARS:
+            svg = None
+            warnings.append("حجم نسخهٔ برداری پنل از محدودهٔ خروجی بیشتر است؛ تصویر PNG درج شد")
+    return output.getvalue(), warnings, svg
 
 
 def render_composite(code: str, dpi: int = 150) -> bytes:
-    data, _ = _render_composite_with_info(code, dpi, False, 0)
+    data, _, _ = _render_composite_with_info(code, dpi, False, 0)
     return data
 
 
@@ -5984,7 +6105,7 @@ def _validate_schemdraw_ast(py_code: str) -> ast.Module:
     return tree
 
 
-def run_schemdraw(py_code: str, dpi: int = 150, allow_unsafe_python: bool = False) -> bytes:
+def _schemdraw_svg(py_code: str, allow_unsafe_python: bool) -> str:
     env_allow = os.environ.get("SARV_ALLOW_UNSAFE_PYTHON", "").strip().lower() in ("1", "true", "yes")
     if not (allow_unsafe_python or env_allow):
         raise SecurityError(
@@ -5992,11 +6113,10 @@ def run_schemdraw(py_code: str, dpi: int = 150, allow_unsafe_python: bool = Fals
             "از سینتکس امن circuitikz / blockdiag / spice / logic / ladder / svg استفاده کنید "
             "یا گزینهٔ allow_unsafe_python=True را صراحتاً فعال نمایید."
         )
-    dpi = _number(dpi, "DPI", positive=True)
     env = {**os.environ, "MPLBACKEND": "Agg"}
     try:
         proc = subprocess.run(
-            [sys.executable, str(Path(__file__).resolve()), "--schemdraw-worker", str(dpi)],
+            [sys.executable, str(Path(__file__).resolve()), "--schemdraw-worker"],
             input=py_code.encode("utf-8"), capture_output=True, env=env, timeout=20,
         )
     except subprocess.TimeoutExpired as exc:
@@ -6006,11 +6126,14 @@ def run_schemdraw(py_code: str, dpi: int = 150, allow_unsafe_python: bool = Fals
         reason = message[-1] if message else f"exit status {proc.returncode}"
         error_type = SecurityError if proc.returncode == 2 else CircuitError
         raise error_type(f"اجرای SchemDraw ناموفق بود: {reason[:400]}")
-    _png_size(proc.stdout)
-    return proc.stdout
+    return sanitize_svg(proc.stdout.decode("utf-8"))
 
 
-def _schemdraw_worker(py_code: str, dpi: float) -> bytes:
+def run_schemdraw(py_code: str, dpi: int = 150, allow_unsafe_python: bool = False) -> bytes:
+    return svg_to_png(_schemdraw_svg(py_code, allow_unsafe_python), dpi)
+
+
+def _schemdraw_worker(py_code: str) -> bytes:
     tree = _validate_schemdraw_ast(py_code)
     sd = _try_import("schemdraw")
     if sd is None:
@@ -6044,7 +6167,7 @@ def _schemdraw_worker(py_code: str, dpi: float) -> bytes:
     for value in ns.values():
         if isinstance(value, sd.Drawing):
             data = value.get_imagedata("svg")
-            return render_raw_svg(data.decode("utf-8") if isinstance(data, bytes) else str(data), dpi)
+            return data if isinstance(data, bytes) else str(data).encode("utf-8")
     raise CircuitError("هیچ schemdraw.Drawing در اسکریپت ساخته نشد")
 
 
@@ -6088,6 +6211,7 @@ class RenderResult:
     kind: str
     warnings: List[str] = field(default_factory=list)
     meta: Dict[str, Any] = field(default_factory=dict)
+    svg: Optional[str] = None
 
     def save(self, path: str) -> str:
         if not self.png:
@@ -6101,9 +6225,26 @@ class RenderResult:
         return self.kind != "error"
 
 
+def _vector_result(svg: str, dpi: float, kind: str, warnings: Optional[List[str]] = None,
+                   meta: Optional[Dict[str, Any]] = None) -> RenderResult:
+    vector = _outline_persian(svg)
+    notes = list(warnings or ())
+    density = dpi
+    if kind != "svg":
+        vector = _svg_viewport(vector, None)
+        opening = _SVG_OPEN_RE.search(vector)[0]
+        dimensions = ET.fromstring(opening if opening.endswith("/>") else opening + "</svg>")
+        width, height = (float(dimensions.get(axis)) for axis in ("width", "height"))
+        scale = min(_MAX_RASTER_SIDE / max(width, height), math.sqrt(_MAX_RASTER_PIXELS / (width * height)))
+        if dpi / 72 > scale:
+            density = scale * 72 * 0.99
+            notes.append(f"برای جا شدن تصویر PNG، وضوحِ نسخهٔ سازگار به {density:.0f} DPI تنظیم شد")
+    return RenderResult(svg_to_png(vector, density), kind, notes, meta or {}, vector)
+
+
 _CIRCUIT_TAG_ALIASES = {
-    "circuitikz": "circuitikz", "circuit": "circuitikz", "tikz": "circuitikz",
-    "tikzpicture": "circuitikz", "tex": "circuitikz",
+    "circuitikz": "circuitikz", "circuit": "circuitikz", "tikz": "tikz-latex",
+    "tikzpicture": "tikz-latex", "tex": "tikz-latex",
     "tikz-latex": "tikz-latex", "xelatex": "tikz-latex", "latex-tikz": "tikz-latex",
     "blockdiag": "blockdiag", "blockdiagram": "blockdiag", "block": "blockdiag",
     "sequential": "blockdiag", "control": "blockdiag",
@@ -6209,53 +6350,62 @@ def render_circuit(
         kind = classify_circuit(code, tag)
         dpi = _number(dpi, "DPI", positive=True)
         parser = _SCHEMATIC_PARSERS.get(kind)
+        if kind == "circuitikz" and _ADVANCED_TIKZ.search(code):
+            data, warnings, svg = _render_tikz_latex_with_info(code, dpi=dpi, allow_fallback=False)
+            return RenderResult(data, kind, warnings, svg=svg)
         if parser is not None:
-            sch = parser(code)
-            return RenderResult(
-                render_schematic(sch, dpi), kind, sch.notes.copy(),
+            try:
+                sch = parser(code)
+            except CircuitError:
+                if kind != "circuitikz" or not shutil.which("xelatex") and not shutil.which("pdflatex"):
+                    raise
+                data, warnings, svg = _render_tikz_latex_with_info(code, dpi=dpi, allow_fallback=False)
+                return RenderResult(data, kind, warnings, svg=svg)
+            return _vector_result(
+                schematic_to_svg(sch), dpi, kind, sch.notes.copy(),
                 {"comps": len(sch.comps), "blocks": len(sch.blocks), "wires": len(sch.wires)},
             )
         if kind == "pid":
             from circuit_pid import parse_pid
 
             sch = parse_pid(code)
-            return RenderResult(render_schematic(sch, dpi), kind, sch.notes.copy())
+            return _vector_result(schematic_to_svg(sch), dpi, kind, sch.notes.copy())
         if kind == "pcb":
             from circuit_pcb import pcb_svg
 
             result = CircuitEngine.route_pcb(code)
             warnings = [f"نت «{net}» به پد «{pad}» نرسید" for net, pad in result.unrouted]
-            return RenderResult(svg_to_png(pcb_svg(result), dpi), kind, warnings, {"board": result})
+            return _vector_result(pcb_svg(result), dpi, kind, warnings, {"board": result})
         if kind in {"logic-sim", "ladder-sim"}:
             from circuit_waveforms import waveform_svg
 
             result = CircuitEngine.simulate_logic(code) if kind == "logic-sim" else CircuitEngine.simulate_ladder(code)
             unit = "ns" if kind == "logic-sim" else "ms"
             svg = waveform_svg(result.waveforms(), result.title, unit, digital=True)
-            return RenderResult(svg_to_png(svg, dpi), kind, meta={"simulation": result})
+            return _vector_result(svg, dpi, kind, meta={"simulation": result})
         if kind == "spice-sim":
             from circuit_waveforms import Waveform, waveform_svg
 
             result = simulate_spice(code)
             waves = [Waveform(name, result.time, values, result.units[name])
                      for name, values in result.signals.items()]
-            return RenderResult(svg_to_png(waveform_svg(waves, "تحلیل گذرای SPICE", "s"), dpi), kind,
-                                meta={"simulation": result})
+            return _vector_result(waveform_svg(waves, "تحلیل گذرای SPICE", "s"), dpi, kind,
+                                  meta={"simulation": result})
         if kind == "phasor":
             src = build_phasor_svg(code, 760 if width is None else width, 380 if height is None else height)
-            return RenderResult(svg_to_png(src, dpi), kind)
+            return _vector_result(src, dpi, kind)
         if kind == "wiring":
-            return RenderResult(svg_to_png(build_wiring_svg(code, 780 if width is None else width), dpi), kind)
+            return _vector_result(build_wiring_svg(code, 780 if width is None else width), dpi, kind)
         if kind == "svg":
-            return RenderResult(render_raw_svg(code, dpi=dpi), kind)
+            return _vector_result(sanitize_svg(code), dpi, kind)
         if kind == "tikz-latex":
-            data, warnings = _render_tikz_latex_with_info(code, dpi=dpi)
-            return RenderResult(data, kind, warnings=warnings)
+            data, warnings, svg = _render_tikz_latex_with_info(code, dpi=dpi)
+            return RenderResult(data, kind, warnings=warnings, svg=svg)
         if kind == "composite":
-            data, warnings = _render_composite_with_info(code, dpi, allow_unsafe_python, _composite_depth)
-            return RenderResult(data, kind, warnings=warnings)
+            data, warnings, svg = _render_composite_with_info(code, dpi, allow_unsafe_python, _composite_depth)
+            return RenderResult(data, kind, warnings=warnings, svg=svg)
         if kind == "schemdraw":
-            return RenderResult(run_schemdraw(code, dpi=dpi, allow_unsafe_python=allow_unsafe_python), kind)
+            return _vector_result(_schemdraw_svg(code, allow_unsafe_python), dpi, kind)
         raise CircuitError(f"قالب نامعتبر: {kind}")
     except Exception as exc:
         logger.debug("render_circuit failed (%s)", kind or "classification", exc_info=True)
@@ -6341,7 +6491,7 @@ class CircuitEngine:
 
     @staticmethod
     def has_composite_backend() -> bool:
-        return pymupdf is not None
+        return _pillow_image is not None
 
     @staticmethod
     def render_half_wave_preset() -> bytes:
@@ -6414,6 +6564,8 @@ class CircuitEngine:
     @staticmethod
     def render_svg(svg_code: str, dpi: int = 150) -> bytes:
         return render_raw_svg(svg_code, dpi=dpi)
+
+    compile_tikz_pdf = staticmethod(compile_tikz_pdf)
 
     @staticmethod
     def render_tikz_latex(tex_code: str, dpi: int = 200, allow_fallback: bool = True) -> bytes:
@@ -6516,9 +6668,9 @@ def _self_test() -> None:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "--schemdraw-worker":
+    if sys.argv[1:] == ["--schemdraw-worker"]:
         try:
-            sys.stdout.buffer.write(_schemdraw_worker(sys.stdin.buffer.read().decode("utf-8"), float(sys.argv[2])))
+            sys.stdout.buffer.write(_schemdraw_worker(sys.stdin.buffer.read().decode("utf-8")))
         except CircuitError as exc:
             print(exc, file=sys.stderr)
             raise SystemExit(2 if isinstance(exc, SecurityError) else 1)

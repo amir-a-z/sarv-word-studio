@@ -28,6 +28,14 @@ class DigitalTimingTests(unittest.TestCase):
         with self.assertRaisesRegex(CircuitError, "بیت"):
             parse_logic("IN DATA/4\nY = BUF(DATA[4])\nOUT Y")
 
+    def test_packed_bus_can_be_split_by_the_schematic_and_simulator(self):
+        code = ("IN A, B\nD = PACK(A, B)\nQ = BUF(D[1])\nOUT Q\n"
+                "AT 0 A=1, B=0\nWATCH D, Q\nRUN 10")
+        self.assertIn("D[1]", [part.cid for part in parse_logic(code.split("AT 0")[0]).comps])
+        signal = CircuitEngine.simulate_logic(code).signals
+        self.assertIn((1, "10"), signal["D"])
+        self.assertIn((2, "1"), signal["Q"])
+
     def test_short_pulse_is_cancelled_by_inertial_delay(self):
         code = ("IN A, E\nY = TRI(A, E)\nOUT Y\nDELAY 4\nRUN 20\n"
                 "AT 0 A=0, E=1\nAT 6 A=1\nAT 7 A=0\nAT 13 E=0")
