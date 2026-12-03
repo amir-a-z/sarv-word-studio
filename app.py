@@ -3318,7 +3318,7 @@ async function showCircuitGraphic(button) {
     card.querySelector(".vc-graphic")?.remove();
     const figure = el("div", "vc-graphic");
     const img = document.createElement("img");
-    img.alt = "خروجی رندر مدار";
+    img.alt = "خروجی رندر شکل";
     img.src = "data:image/png;base64," + result.png;
     figure.appendChild(img);
     if (result.warnings.length) {

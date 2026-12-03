@@ -169,6 +169,13 @@ _IMAGE_SIGNATURES: Tuple[bytes, ...] = (
 _XML_DECL_RE = re.compile(r"^\s*<\?xml[^?]*\?>\s*", re.IGNORECASE)
 _FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})([^\n]*)$")
 _TIKZ_BEGIN_RE = re.compile(r"\\begin\{(?P<env>circuitikz|tikzpicture|axis)(?P<star>\*?)\}")
+_MERMAID_HEADER_RE = re.compile(r"(?:flowchart|graph)[ \t]+(?:TD|TB|LR|RL|BT)[ \t]*;?", re.I)
+_MERMAID_NODE_SHAPE = r"(?:\(\[[^\n]*?\]\)|\[[^\n]*?\]|\([^\n]*?\)|\{[^\n]*?\})"
+_MERMAID_NODE_LINE_RE = re.compile(rf"\w+{_MERMAID_NODE_SHAPE};?")
+_MERMAID_EDGE_LINE_RE = re.compile(
+    rf"\w+(?:[ \t]*{_MERMAID_NODE_SHAPE})?[ \t]*(?:--+>|-\.->|==+>)[ \t]*"
+    r"(?:\|[^|]*\|[ \t]*)?\w+"
+)
 _MATH_ENV_BEGIN_RE = re.compile(
     r"\\begin\{(?P<env>equation|align|gather|multline|eqnarray|flalign|alignat)(?P<star>\*?)\}"
 )
@@ -258,6 +265,7 @@ _PLOT_FENCE_TAGS = frozenset({
     "tikz",
 })
 _PYTHON_FENCE_TAGS = frozenset({"python", "py", "matplotlib", "python-plot"})
+_PLAIN_CODE_FENCE_TAGS = frozenset({"text", "plaintext", "plain", "code", "markdown", "md"})
 
 _INVALID_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _WINDOWS_RESERVED_NAMES = frozenset({
@@ -883,6 +891,35 @@ def _extract_env_block(lines: List[str], start_idx: int, env_name: str, star: st
     return None
 
 
+def _diagram_fence_tag(tag: str, body: str) -> str:
+    """Recognize strongly marked diagram formats in untyped or mislabeled fences."""
+    if tag in _MATH_FENCE_TAGS | _CIRCUIT_FENCE_TAGS | _PLOT_FENCE_TAGS | _PLAIN_CODE_FENCE_TAGS:
+        return tag
+    lines = (line.strip() for line in body.splitlines())
+    first = next((line for line in lines if line and not line.startswith("%")), "")
+    if _MERMAID_HEADER_RE.fullmatch(first):
+        return "mermaid"
+    env = _TIKZ_BEGIN_RE.match(first)
+    if env:
+        return {"circuitikz": "circuitikz", "tikzpicture": "tikz", "axis": "axis"}[env.group("env")]
+    return tag
+
+
+def _extract_mermaid_block(lines: List[str], start_idx: int) -> Optional[Tuple[str, int]]:
+    """Keep the graph's statements together and leave surrounding prose to Markdown."""
+    end = start_idx + 1
+    for i in range(end, len(lines)):
+        line = lines[i].strip()
+        if not line or line.startswith("%%"):
+            continue
+        if not (_MERMAID_EDGE_LINE_RE.match(line) or _MERMAID_NODE_LINE_RE.fullmatch(line)):
+            break
+        end = i + 1
+    if end > start_idx + 1:
+        return "\n".join(lines[start_idx:end]), end
+    return None
+
+
 def _split_non_fenced_blocks(text: str, base_line: int = 1) -> List[ParsedBlock]:
     lines = text.split("\n")
     blocks: List[ParsedBlock] = []
@@ -902,6 +939,17 @@ def _split_non_fenced_blocks(text: str, base_line: int = 1) -> List[ParsedBlock]
         line = lines[i]
         stripped = line.strip()
         cur_ln = base_line + i
+
+        if _MERMAID_HEADER_RE.fullmatch(stripped):
+            extracted = _extract_mermaid_block(lines, i)
+            if extracted is not None:
+                body, next_i = extracted
+                flush_text(cur_ln - 1)
+                blocks.append(ParsedBlock("fenced", "mermaid", body,
+                                          line_start=cur_ln, line_end=base_line + next_i - 1))
+                buf_start = base_line + next_i
+                i = next_i
+                continue
 
         if _is_markdown_table_line(stripped):
             if not text_buf:
@@ -996,6 +1044,7 @@ def parse_document_blocks(raw_text: str) -> List[ParsedBlock]:
     for kind, _tag, body, info, l_start, l_end in _parse_fenced_blocks(raw_text):
         if kind == "fenced":
             tag, fig_id, width_in, caption, defer = _parse_fence_metadata(info)
+            tag = _diagram_fence_tag(tag, body)
             result.append(ParsedBlock("fenced", tag, body, info, l_start, l_end,
                                       fig_id, width_in, caption, defer))
         else:
@@ -1510,12 +1559,20 @@ class WordDocumentBuilder:
             return block.tag != "axis" and "\\begin{axis}" not in block.body and "\\addplot" not in block.body
         return False
 
+    @classmethod
+    def _is_visual_block(cls, block: ParsedBlock) -> bool:
+        return cls._is_circuit_block(block) or block.tag in _PLOT_FENCE_TAGS or block.kind == "tikz"
+
     def _render_circuit_result(self, block: ParsedBlock, dpi: int):
         tag = block.tag
         if tag in {"tikz", "tikzpicture"}:
             has_circuit_symbols = _CIRCUIT_BODY_RE.search(block.body) or _CIRCUIT_TO_COMP_RE.search(block.body)
             tag = "circuitikz" if has_circuit_symbols else "tikz-latex"
         return self.circuit_engine.render_result(block.body, tag=tag, dpi=dpi, strict=True,
+                                                 allow_unsafe_python=self.allow_unsafe_python)
+
+    def _render_plot_result(self, block: ParsedBlock, dpi: int):
+        return self.diagram_engine.render_result(block.body, block_tag=block.tag, dpi=dpi, strict=True,
                                                  allow_unsafe_python=self.allow_unsafe_python)
 
     def _render_visual_block(self, block: ParsedBlock, warnings: list) -> Tuple[bytes, float, Optional[str]]:
@@ -1533,10 +1590,7 @@ class WordDocumentBuilder:
         if self.diagram_engine is None:
             raise RuntimeError("موتور نمودار (engine_plots_3d.py) در دسترس نیست.")
         if hasattr(self.diagram_engine, "render_result"):
-            res = self.diagram_engine.render_result(
-                block.body, block_tag=block.tag, dpi=160, strict=True,
-                allow_unsafe_python=self.allow_unsafe_python,
-            )
+            res = self._render_plot_result(block, dpi=160)
             for w in (getattr(res, "warnings", None) or []):
                 warnings.append({"type": f"Plot ({block.tag})", "line": block.line_start,
                                  "source": block.body[:60], "error": str(w)})
@@ -1722,6 +1776,7 @@ class WordDocumentBuilder:
                     set_paragraph_rtl(p)
                 else:
                     set_paragraph_ltr(p)
+                p.paragraph_format.keep_with_next = True
                 p.paragraph_format.space_before = Pt(12 if level == 1 else 9)
                 p.paragraph_format.space_after = Pt(4)
                 sz = {1: 16.0, 2: 14.5, 3: 13.0, 4: 12.0}.get(level, 12.5)
@@ -1903,9 +1958,7 @@ class WordDocumentBuilder:
 
         for blk in blocks:
             if blk.kind in ("fenced", "tikz") and blk.fig_id and (blk.fig_id in referenced_figs or blk.defer):
-                if blk.tag not in _MATH_FENCE_TAGS and (
-                    self._is_circuit_block(blk) or blk.tag in _PLOT_FENCE_TAGS or blk.kind == "tikz"
-                ):
+                if blk.tag not in _MATH_FENCE_TAGS and self._is_visual_block(blk):
                     try:
                         png_bytes, w_in, vector = self._render_visual_block(blk, warnings)
                         self._fig_registry[blk.fig_id] = (png_bytes, blk.width_in or w_in, blk.caption, vector)
@@ -1961,7 +2014,7 @@ class WordDocumentBuilder:
                         self._insert_code_or_ascii_box(doc, block.body, title=block.caption or "کد پایتون")
                         continue
 
-                    if self._is_circuit_block(block) or block.tag in _PLOT_FENCE_TAGS or block.kind == "tikz":
+                    if self._is_visual_block(block):
                         png_bytes, w_in, vector = self._render_visual_block(block, warnings)
                         self._insert_centered_image(doc, png_bytes, caption=block.caption, width_in=w_in, svg=vector)
                         stats["images"] += 1
@@ -2478,15 +2531,20 @@ def _preview_plain_md(text: str) -> str:
 
 
 def render_circuit_preview(content: str, line: int) -> dict:
-    """Render one selected editor block through the same circuit backend as Word."""
+    """Render a selected diagram through the same backend as Word."""
     builder = WordDocumentBuilder()
-    if builder.circuit_engine is None:
-        raise RuntimeError("موتور مدار در دسترس نیست")
     block = next((b for b in parse_document_blocks(content)
-                  if b.line_start == line and builder._is_circuit_block(b)), None)
+                  if b.line_start == line and builder._is_visual_block(b) and b.tag not in _PYTHON_FENCE_TAGS), None)
     if block is None:
-        raise ValueError("بلوک مدار در این خط یافت نشد")
-    result = builder._render_circuit_result(block, dpi=108)
+        raise ValueError("بلوک شکل در این خط یافت نشد")
+    if builder._is_circuit_block(block):
+        if builder.circuit_engine is None:
+            raise RuntimeError("موتور مدار در دسترس نیست")
+        result = builder._render_circuit_result(block, dpi=108)
+    else:
+        if builder.diagram_engine is None:
+            raise RuntimeError("موتور نمودار در دسترس نیست")
+        result = builder._render_plot_result(block, dpi=108)
     board = result.meta.get("board")
     return {"success": True, "png": base64.b64encode(result.png).decode("ascii"),
             "warnings": result.warnings, "pcb": board.kicad() if board else ""}
@@ -2537,7 +2595,7 @@ def render_preview_html(content: str, font_fa: str = "B Nazanin") -> dict:
             col = badge_colors.get(tag_lbl, "#475569")
             id_suffix = f" #{_html.escape(blk.fig_id)}" if blk.fig_id else ""
             render_button = ('<button class="btn vc-render" type="button">نمایش شکل</button>'
-                             if WordDocumentBuilder._is_circuit_block(blk) else "")
+                             if WordDocumentBuilder._is_visual_block(blk) and blk.tag not in _PYTHON_FENCE_TAGS else "")
             parts.append(
                 f'<div class="doc-visual-card" style="--badge:{col}" data-line="{ls}" data-line-start="{ls}" data-line-end="{le}">'
                 f'<div class="vc-head"><span class="vc-badge">{_html.escape(tag_lbl)}{id_suffix}</span>'

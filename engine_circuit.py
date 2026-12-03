@@ -5777,6 +5777,12 @@ def compile_tikz_pdf(tex_code: str, timeout: int = 25) -> bytes:
     text = (tex_code or "").strip()
     if not text:
         raise CircuitError("کد TikZ/LaTeX خالی است")
+    fragment = re.fullmatch(
+        r"(\\begin\{(?P<env>tikzpicture|circuitikz)\}[\s\S]*\\end\{(?P=env)\})[ \t]*\r?\n\s*\)",
+        text,
+    )
+    if fragment:
+        text = fragment[1]
     if _DANGEROUS_TEX_CMDS.search(text):
         raise SecurityError("دستور LaTeX خارج از محدودهٔ رندر مسدود شد")
     timeout = _number(timeout, "زمان کامپایل", positive=True)
