@@ -105,7 +105,7 @@ _XLINK_NS = "http://www.w3.org/1999/xlink"
 _SVG_OPEN_RE = re.compile(r"""<svg(?=\s|/?>)(?:[^>'"]|"[^"]*"|'[^']*')*>""")
 _SVG_LENGTH_RE = re.compile(r"\s*(\d*\.?\d+(?:[eE][+-]?\d+)?)\s*(px|pt|pc|mm|cm|in|q|%)?\s*", re.I)
 _SVG_DIMS_RE = re.compile(r"""\s(?:width|height)\s*=\s*(?:"[^"]*"|'[^']*')""")
-_SVG_UNIT_PT = {"px": 1.0, "pt": 1.0, "pc": 12.0, "mm": 72 / 25.4, "cm": 72 / 2.54,
+_SVG_UNIT_PT = {"px": 72 / 96, "pt": 1.0, "pc": 12.0, "mm": 72 / 25.4, "cm": 72 / 2.54,
                 "in": 72.0, "q": 72 / 101.6}
 
 
@@ -123,7 +123,7 @@ def _check_raster_size(width: float, height: float) -> None:
         raise RasterizationError(f"ابعاد تصویر خارج از محدودهٔ خروجی PNG است: {width:.0f} × {height:.0f}")
 
 
-def _svg_viewport(svg: str, dpi: Optional[float]) -> str:
+def _svg_viewport(svg: str, dpi: Optional[float], *, css_pixels: bool = False) -> str:
     """Normalize absolute canvas units, and check its raster size before converting."""
     if len(svg) > _MAX_SVG_CHARS:
         raise RasterizationError("اندازهٔ SVG بیش از حد مجاز است")
@@ -146,6 +146,10 @@ def _svg_viewport(svg: str, dpi: Optional[float]) -> str:
     else:
         vb_w, vb_h = 300.0, 150.0
 
+    default_unit = _SVG_UNIT_PT["px"] if css_pixels else 1.0
+    ratio = vb_w / vb_h
+    vb_w, vb_h = vb_w * default_unit, vb_h * default_unit
+
     def dimension(name, basis):
         raw = root.get(name)
         if raw is None:
@@ -153,21 +157,23 @@ def _svg_viewport(svg: str, dpi: Optional[float]) -> str:
         parsed = _SVG_LENGTH_RE.fullmatch(raw)
         if not parsed:
             raise RasterizationError(f"واحد یا مقدار «{name}» در SVG معتبر نیست: {raw}")
-        unit = (parsed[2] or "px").lower()
+        unit = (parsed[2] or "").lower()
         magnitude = _number(parsed[1], name, positive=True)
-        return basis * magnitude / 100 if unit == "%" else magnitude * _SVG_UNIT_PT[unit]
+        return basis * magnitude / 100 if unit == "%" else magnitude * _SVG_UNIT_PT.get(unit, default_unit)
 
     w, h = dimension("width", vb_w), dimension("height", vb_h)
     if w is None:
-        w = vb_w if h is None or not box else h * (vb_w / vb_h)
+        w = vb_w if h is None or not box else h * ratio
     if h is None:
-        h = vb_h if not box else w * (vb_h / vb_w)
+        h = vb_h if not box else w / ratio
     if dpi is not None:
         scale = dpi / 72
         _check_raster_size(w * scale, h * scale)
 
     # Keep the SVG point-based convention used by generated diagrams across all converters.
     attrs = _SVG_DIMS_RE.sub("", opening[4:-2] if opening.endswith("/>") else opening[4:-1])
+    if css_pixels and not box:
+        attrs += f' viewBox="0 0 {w / default_unit:.6f} {h / default_unit:.6f}"'
     ending = "/>" if opening.endswith("/>") else ">"
     normalized = f'<svg{attrs} width="{w:.6f}" height="{h:.6f}"{ending}'
     return svg[:match.start()] + normalized + svg[match.end():]
@@ -288,10 +294,10 @@ def _outline_persian(svg: str) -> str:
         return svg
 
 
-def svg_to_png(svg_str: str, dpi: int = 150) -> bytes:
+def svg_to_png(svg_str: str, dpi: int = 150, *, css_pixels: bool = False) -> bytes:
     """تبدیل SVG به PNG با کیفیت واقعی DPI و اولویت‌دهی فونت فارسی."""
     dpi = _number(dpi, "DPI", positive=True)
-    svg_ready = _inject_persian_font_if_needed(_outline_persian(_svg_viewport(svg_str, dpi)))
+    svg_ready = _inject_persian_font_if_needed(_outline_persian(_svg_viewport(svg_str, dpi, css_pixels=css_pixels)))
     zoom = dpi / 72.0
     errs: List[str] = []
 
@@ -3091,7 +3097,7 @@ def parse_circuitikz(code: str) -> Schematic:
             expanded.append(t)
         return ", ".join(expanded)
 
-    def resolve_base_point(inner: str) -> Optional[Pt]:
+    def resolve_base_point(inner: str, local_scale: float = 1.0) -> Optional[Pt]:
         s = inner.strip()
         dx_u, dy_u = 0.0, 0.0
         # پشتیبانی از شیفت داخل مختصات: `[yshift=3mm, xshift=-2mm]comb.west`
@@ -3119,23 +3125,23 @@ def parse_circuitikz(code: str) -> Schematic:
                 elif nm in comps_by_id:
                     pt = _anchor_pt_comp(comps_by_id[nm], anc)
             if pt is None:
-                pt = _parse_xy_raw(s, scale=scale)
+                pt = _parse_xy_raw(s, scale=scale * local_scale)
         if pt is None:
             return None
         return (pt[0] + dx_u, pt[1] + dy_u)
 
-    def resolve_coord(raw_inner: str, cur_px: Pt, rel_mode: int = 0) -> Optional[Pt]:
+    def resolve_coord(raw_inner: str, cur_px: Pt, rel_mode: int = 0, local_scale: float = 1.0) -> Optional[Pt]:
         s = raw_inner.strip()
         # بررسی تقاطع عمود `(A |- B)` و `(A -| B)` در سطح بالا
         p: Optional[Pt] = None
         m_perp = re.match(r"^(.+?)\s*(\|-|-\|)\s*(.+)$", s)
         if m_perp:
-            pa = resolve_base_point(m_perp.group(1))
-            pb = resolve_base_point(m_perp.group(3))
+            pa = resolve_base_point(m_perp.group(1), local_scale)
+            pb = resolve_base_point(m_perp.group(3), local_scale)
             if pa and pb:
                 p = (pa[0], pb[1]) if m_perp.group(2) == "|-" else (pb[0], pa[1])
         else:
-            p = resolve_base_point(s)
+            p = resolve_base_point(s, local_scale)
         if p is None:
             return None
         wp = (p[0] * U, -p[1] * U)
@@ -3335,7 +3341,13 @@ def parse_circuitikz(code: str) -> Schematic:
         draw_opts = ""
         if pos < n and s[pos] == "[":
             draw_opts, pos = _read_balanced(s, pos, "[", "]")
-        style = _parse_draw_style(", ".join((begin_opts, expand_node_opts(draw_opts))))
+        expanded_opts = expand_node_opts(draw_opts)
+        local_scale = 1.0
+        for option in _split_top_level(expanded_opts):
+            key, _, value = option.partition("=")
+            if key.strip().lower() == "scale":
+                local_scale *= _number(value.strip(), "scale در مسیر TikZ")
+        style = _parse_draw_style(", ".join((begin_opts, expanded_opts)))
         visible_path = s.startswith(r"\draw") or bool(re.search(r"(?:^|,)\s*draw\s*(?:=|,|$)", draw_opts))
 
         cur: Optional[Pt] = None
@@ -3365,7 +3377,7 @@ def parse_circuitikz(code: str) -> Schematic:
 
             if pos < n and s[pos] == "(":
                 c_inner, pos = _read_balanced(s, pos, "(", ")")
-                p = resolve_coord(c_inner, relative_base or (0.0, 0.0), rel_mode)
+                p = resolve_coord(c_inner, relative_base or (0.0, 0.0), rel_mode, local_scale)
                 if p is None:
                     sch.notes.append(f"مختصات «({c_inner})» در مسیر TikZ حل نشد")
                     cur = start_pt = relative_base = None
@@ -3538,7 +3550,7 @@ def parse_circuitikz(code: str) -> Schematic:
                     opts, end = _read_balanced(s, pos, "[", "]")
                     m_rad = re.fullmatch(r"\s*radius\s*=\s*(.+)", opts, re.I)
                     radius = m_rad[1] if m_rad else ""
-                rad = _unit_to_px(radius) * scale
+                rad = _unit_to_px(radius) * abs(scale * local_scale)
                 if rad > 0 and math.isfinite(rad):
                     if visible_path:
                         shape = Svg(10, 10)
@@ -3548,6 +3560,43 @@ def parse_circuitikz(code: str) -> Schematic:
                         sch.extra_bounds.append((cur[0] - rad, cur[1] - rad, cur[0] + rad, cur[1] + rad))
                     pos = end
                     continue
+            if re.match(r"\barc\b", s[pos:]) and cur is not None:
+                pos = skip_spaces(s, pos + 3)
+                a = b = radius = ""
+                if pos < n and s[pos] == "(":
+                    value, pos = _read_balanced(s, pos, "(", ")")
+                    fields = value.split(":")
+                    if len(fields) == 3:
+                        a, b, radius = fields
+                elif pos < n and s[pos] == "[":
+                    value, pos = _read_balanced(s, pos, "[", "]")
+                    opts = {}
+                    for option in _split_top_level(value):
+                        key, sep, val = option.partition("=")
+                        if sep:
+                            opts[key.strip()] = val.strip()
+                    a, b, radius = (opts.get(key, "") for key in ("start angle", "end angle", "radius"))
+                    if not b and "delta angle" in opts and a:
+                        b = str(_number(a, "شروع کمان") + _number(opts["delta angle"], "اندازهٔ کمان"))
+                if not all((a, b, radius)):
+                    raise CircuitError("قالب کمان TikZ باید زاویهٔ آغاز، پایان و شعاع داشته باشد")
+                start = _number(a.strip(), "شروع کمان")
+                delta = _number(b.strip(), "پایان کمان") - start
+                r = _unit_to_px(radius) * scale * local_scale
+                if not math.isfinite(delta) or abs(delta) > 360 or r == 0:
+                    raise CircuitError("شعاع و دامنهٔ کمان TikZ معتبر نیست")
+                ang = math.radians(start % 360)
+                cx, cy = cur[0] - r * math.cos(ang), cur[1] + r * math.sin(ang)
+                segments = max(1, math.ceil(abs(delta) / 5.0))
+                angles = [ang + math.radians(delta * k / segments) for k in range(1, segments + 1)]
+                pts = [cur, *((cx + r * math.cos(t), cy - r * math.sin(t)) for t in angles)]
+                if visible_path:
+                    old_count = len(sch.wires)
+                    sch.add_wire(pts, dashed=style["dashed"], color=style["color"], sw=style["sw"],
+                                 no_junction=style["arrow_end"] or style["arrow_start"])
+                    drawn_wires_in_stmt.extend(sch.wires[old_count:])
+                cur = relative_base = pts[-1]
+                continue
             sch.notes.append(f"بخش پشتیبانی‌نشده در مسیر TikZ: {s[pos:pos + 100]}")
             break
 
@@ -3780,15 +3829,21 @@ def parse_blockdiag(code: str) -> Schematic:
     if raw.startswith("{"):
         spec = _loads_tolerant_json(raw)
         sch.title = str(spec.get("title", ""))
-        for b in (_records(spec, "boxes") or _records(spec, "blocks")):
+        box_specs = _records(spec, "boxes") or _records(spec, "blocks")
+        # Reserve explicit positions before placing omitted ones.
+        for b in sorted(box_specs, key=lambda row: "at" not in row):
             cid = str(b.get("id", ""))
             check_id(cid)
             txt = str(b.get("text") or b.get("label") or cid)
             est_w, est_h = _estimate_label_size(txt, 13.0)
             bw = _number(b.get("w", max(est_w + 38.0, 150.0)), f"{cid}.w", positive=True)
             bh = _number(b.get("h", max(est_h + 24.0, 62.0)), f"{cid}.h", positive=True)
-            x, y = _numeric_pair(b.get("at", [0.0, 0.0]), f"{cid}.at")
-            cx, cy = x * grid_x, -y * grid_y
+            if "at" in b:
+                x, y = _numeric_pair(b["at"], f"{cid}.at")
+                cx, cy = x * grid_x, -y * grid_y
+            else:
+                cx = max((box.x + box.w for box in sch.blocks), default=-bw / 2.0 - 70.0) + bw / 2.0 + 70.0
+                cy = 0.0
             fill, stroke = _parse_box_theme(str(b.get("color", "blue")))
             bx = BlockBox(cid=cid, x=cx - bw / 2.0, y=cy - bh / 2.0, w=bw, h=bh, text=txt, fill=fill, stroke=stroke)
             sch.blocks.append(bx)
@@ -4186,6 +4241,77 @@ def _logic_ports(rec: Dict[str, Any]) -> None:
     rec.update(input_pins=lhs, output_pins=rhs, pin_args=pin_args)
 
 
+def _infer_logic_buses(statements: List[Dict[str, Any]], buses: Dict[str, Tuple[int, ...]]) -> None:
+    from collections import deque
+
+    from circuit_logic import VECTOR_GATES, VECTOR_CONTROL_PINS
+
+    def canonical(token: str) -> str:
+        component, dot, pin = token.partition(".")
+        return component + dot + pin.lower()
+
+    def width(token: str) -> int:
+        if re.fullmatch(r"0b[01xz]+", token, re.I):
+            return len(token) - 2
+        return len(buses.get(canonical(token), (0,)))
+
+    def ports(rec):
+        for i, pin in enumerate(rec["output_pins"]):
+            alias = f"{rec['id']}.{pin.lower()}"
+            yield (rec["outs"][i] if i < len(rec["outs"]) else alias), alias
+
+    def widths_for(rec):
+        return [width(name) for pin, name in rec["pin_args"] if pin not in VECTOR_CONTROL_PINS]
+
+    sinks: Dict[str, Set[int]] = {}
+    for i, rec in enumerate(statements):
+        for _, name in rec["pin_args"]:
+            sinks.setdefault(canonical(name), set()).add(i)
+        for signal, alias in ports(rec):
+            bits = buses.get(signal, buses.get(alias))
+            if bits is not None:
+                if alias in buses and buses[alias] != bits:
+                    raise CircuitError(f"عرض باس «{signal}» با «{alias}» سازگار نیست")
+                buses[signal] = buses[alias] = bits
+
+    declared = set(buses)
+    remaining = deque(range(len(statements)))
+    queued = set(remaining)
+    while remaining:
+        i = remaining.popleft()
+        queued.remove(i)
+        rec = statements[i]
+        fn = rec["fname"]
+        if fn not in VECTOR_GATES:
+            continue
+        widths = widths_for(rec)
+        for signal, alias in ports(rec):
+            current = width(signal)
+            inferred = sum(widths) if fn == "PACK" else max([current, *widths])
+            if not 1 <= inferred <= 64:
+                raise CircuitError(f"عرض باس «{signal}» باید بین ۱ تا ۶۴ بیت باشد")
+            if inferred == current:
+                continue
+            if signal in declared:
+                continue
+            buses[signal] = buses[alias] = tuple(range(inferred))
+            for dest in (sinks.get(signal, set()) | sinks.get(alias, set())) - queued:
+                remaining.append(dest)
+                queued.add(dest)
+
+    for rec in statements:
+        if rec["fname"] not in VECTOR_GATES:
+            continue
+        widths = widths_for(rec)
+        for signal, _ in ports(rec):
+            if signal not in declared:
+                continue
+            actual = width(signal)
+            expected = sum(widths) if rec["fname"] == "PACK" else max([actual, *widths])
+            if expected != actual:
+                raise CircuitError(f"عرض سیگنال «{signal}» با عرض باس تعریف‌شده سازگار نیست")
+
+
 def _compile_logic(text: str, watch: Sequence[str] = ()) -> _LogicNetlist:
     title = ""
     inputs: List[str] = []
@@ -4314,20 +4440,7 @@ def _compile_logic(text: str, watch: Sequence[str] = ()) -> _LogicNetlist:
 
     for rec in parsed_stmts:
         _logic_ports(rec)
-        if rec["fname"] == "PACK" and rec["outs"][0] not in buses:
-            width = sum(len(buses[token]) if token in buses else
-                        (len(token) - 2 if re.fullmatch(r"0b[01xz]+", token, re.I) else 1)
-                        for _, token in rec["pin_args"])
-            if not 1 <= width <= 64:
-                raise CircuitError("PACK باید ۱ تا ۶۴ بیت خروجی داشته باشد")
-            if width > 1:
-                buses[rec["outs"][0]] = tuple(range(width))
-        for signal, pin in zip(rec["outs"], rec["output_pins"]):
-            if signal in buses:
-                alternate = f"{rec['id']}.{pin.lower()}"
-                if alternate in buses and buses[alternate] != buses[signal]:
-                    raise CircuitError(f"عرض باس «{signal}» با «{alternate}» سازگار نیست")
-                buses[alternate] = buses[signal]
+    _infer_logic_buses(parsed_stmts, buses)
 
     def add_bit_tap(token: str) -> None:
         match = _LOGIC_BIT.fullmatch(token)
@@ -4875,6 +4988,26 @@ def parse_spice(netlist: str, *, model_files: Optional[Dict[str, str]] = None) -
         sch.add_label((x, c.bbox[3] + 30.0), f"I({sense.cid}) → {c.cid}",
                       size=10.5, fill="#1e3a8a", pinned=True)
 
+    for it in items:
+        if it["letter"] not in {"B", "E", "G"} or len(it["nodes"]) > 2:
+            continue
+        component = comp_by_u[it["cid"].upper()]
+        cx, cy = pos[component.cid]
+        known_nets = set()
+        for ref in re.finditer(r"\bv\(\s*([^()\s,]+)(?:\s*,\s*([^()\s,]+))?\s*\)", it["value"], re.I):
+            known_nets.update(node_key(node) for node in ref.groups() if node)
+        for name in sorted(known_nets - {"0"}):
+            pins = [p for p, device, _ in nets.get(name, ()) if device != component.cid]
+            if not pins:
+                continue
+            a = min(pins, key=lambda p: math.dist(p, (cx, cy)))
+            x = component.bbox[0] - 4 if a[0] <= cx else component.bbox[2] + 4
+            b = x, cy
+            bodies = [c.bbox for c in sch.comps if c is not component]
+            route = orthogonal_route(a, b, bodies, clearance=0.0)
+            if route:
+                sch.add_wire(route, no_junction=True, dashed=True, arrow_end=True, sw=1.35, color="#1e3a8a")
+
     segs: List[Tuple[Pt, Pt, str]] = []
     net_ids = {name: idx for idx, name in enumerate(sorted(nets))}
     obstacles = [c.bbox for c in sch.comps]
@@ -4989,7 +5122,7 @@ def parse_spice(netlist: str, *, model_files: Optional[Dict[str, str]] = None) -
 # ----------------------------------------------------------------------------
 # ۱۶. پارسر ارتقایافتهٔ نردبان کنترل صنعتی NEMA/IEC (parse_ladder)
 # ----------------------------------------------------------------------------
-_PLC_INSTRUCTIONS = {"TON", "TOF", "TP", "CTU", "SET", "RESET"}
+_PLC_INSTRUCTIONS = {"TON", "TOF", "TP", "CTU", "CTD", "SET", "RESET"}
 
 
 @dataclass
@@ -5296,18 +5429,26 @@ def build_phasor_svg(code: str, width: int = 760, height: int = 380) -> str:
         title, panels = _parse_phasor_text(raw)
 
     panel_vectors = [_records(panel, "vectors") for panel in panels]
+    panel_angles = [_records(panel, "angles") for panel in panels]
     if not any(panel_vectors):
         raise CircuitError("هیچ بردار فازوری در بلوک phasor تعریف نشده است")
 
     n_p = len(panels)
     captions = [_estimate_label_size(str(p.get("caption", "")), 12) for p in panels]
     title_w, title_h = _estimate_label_size(title, 15)
+    arc_pads = [max((_number(a.get("radius", 36), "شعاع کمان", positive=True) + 18
+                     + max(_estimate_label_size(str(a.get("label", "θ")), 11.5)) / 2
+                     for a in angles), default=0.0) for angles in panel_angles]
+    top_off = max(38.0, title_h + 12) if title else 18.0
+    bottom_offsets = [max(44.0, h + 14) for _, h in captions]
     pw = max(290.0, _number(width, "عرض phasor", positive=True) / n_p,
              (title_w + 24) / n_p, max(w for w, _ in captions) + 32,
+             2.0 * max(arc_pads) + 80.0,
              max(_estimate_label_size(str(v.get("label", "")), 12)[0]
                  for vectors in panel_vectors for v in vectors) + 24)
     W = pw * n_p
-    H = max(150.0, _number(height, "ارتفاع phasor", positive=True)) + (max(30.0, title_h) if title else 0.0)
+    H = max(_number(height, "ارتفاع phasor", positive=True) + (max(30.0, title_h) if title else 0.0),
+            top_off + max(b + 2.0 * max(20.0, p) for b, p in zip(bottom_offsets, arc_pads)) + 48.0)
     svg = Svg(W, H)
 
     if title:
@@ -5339,10 +5480,10 @@ def build_phasor_svg(code: str, width: int = 760, height: int = 380) -> str:
         ys = [p[1] for p in pts]
         span_x = max(max(xs) - min(xs), 1e-3)
         span_y = max(max(ys) - min(ys), 1e-3)
-        pad_x = 68.0
-        top_off = max(38.0, title_h + 12) if title else 18.0
-        bot_off = max(44.0, captions[idx][1] + 14)
-        scale = min((pw - 2.0 * pad_x) / span_x, max(18.0, H - top_off - bot_off - 40.0) / span_y)
+        pad_x = max(68.0, arc_pads[idx])
+        pad_y = max(20.0, arc_pads[idx])
+        bot_off = bottom_offsets[idx]
+        scale = min((pw - 2.0 * pad_x) / span_x, (H - top_off - bot_off - 2.0 * pad_y) / span_y)
         if scale <= 0 or not math.isfinite(scale):
             raise CircuitError("دامنهٔ بردارهای فازوری بیش از محدودهٔ قابل‌رسم است")
         cx = ox_panel + pw / 2.0 - (min(xs) / 2.0 + max(xs) / 2.0) * scale
@@ -5356,7 +5497,7 @@ def build_phasor_svg(code: str, width: int = 760, height: int = 380) -> str:
         if idx > 0:
             svg.line(ox_panel, top_off + 8.0, ox_panel, H - 14.0, stroke="#cbd5e1", sw=1.0, dash="4,4")
 
-        for a_spec in _records(pspec, "angles"):
+        for a_spec in panel_angles[idx]:
             start = _number(a_spec.get("from", 0.0), "آغاز کمان")
             finish = _number(a_spec.get("to", 30.0), "پایان کمان")
             delta = finish - start
@@ -5574,12 +5715,25 @@ def build_wiring_svg(code: str, width: int = 780) -> str:
     lbl_items: List[LabelItem] = []
     active_pins: Dict[Pt, str] = {}
 
-    def lead(point: Pt) -> Tuple[Pt, Pt]:
+    degree: Dict[str, int] = {}
+    used_slots: Dict[str, int] = {}
+    for cn in conns:
+        for key in ("from", "to"):
+            pin = str(cn.get(key, ""))
+            degree[pin] = degree.get(pin, 0) + 1
+
+    def lead(pin: str, point: Pt) -> List[Pt]:
         x, y = point
         # A small offset per side separates coincident horizontal runs between opposite blocks.
         left_terminal = two_col and x == x_left + box_w
         direction = 1 if left_terminal else -1
-        return (x + 8 * direction, y), (x + 8 * direction, y + 4 * direction)
+        tip = x + 8 * direction
+        if degree[pin] == 1:
+            return [(tip, y), (tip, y + 4 * direction)]
+        slot = used_slots.get(pin, 0)
+        used_slots[pin] = slot + 1
+        spread = (slot / (degree[pin] - 1) - 0.5) * 14.0
+        return [(tip, y + 4 * direction + spread)]
 
     for ti, cn in enumerate(conns):
         k1, k2 = str(cn.get("from", "")), str(cn.get("to", ""))
@@ -5593,9 +5747,9 @@ def build_wiring_svg(code: str, width: int = 780) -> str:
         fallback = _PHASOR_PALETTE[ti % len(_PHASOR_PALETTE)]
         col = _STROKE_COLORS.get(str(c_raw).lower(), _paint(c_raw, fallback))
         tx = (x_chan_start + ti * track_gap) if two_col else (x_chan_start - ti * track_gap)
-        a0, a1 = lead(p1)
-        b0, b1 = lead(p2)
-        points = [p1, a0, a1, (tx, a1[1]), (tx, b1[1]), b1, b0, p2]
+        a = lead(k1, p1)
+        b = lead(k2, p2)
+        points = [p1, *a, (tx, a[-1][1]), (tx, b[-1][1]), *reversed(b), p2]
         svg.path("M " + " L ".join(f"{x:.1f} {y:.1f}" for x, y in points), stroke=col, sw=2.1)
         active_pins.setdefault(p1, col)
         active_pins.setdefault(p2, col)
@@ -5678,14 +5832,51 @@ def _safe_svg_value(value: str) -> bool:
     )
 
 
-def _safe_inline_style(style: str) -> str:
-    accepted = []
-    for declaration in style.split(";"):
-        key, sep, value = declaration.partition(":")
-        key, value = key.strip().lower(), value.strip()
-        if sep and key in _SVG_PRESENTATION and _safe_svg_value(value):
-            accepted.append(f"{key}:{value}")
-    return ";".join(accepted)
+def _static_svg_styles(root: ET.Element) -> Dict[ET.Element, str]:
+    import cssselect2
+    import tinycss2
+
+    def clean(tokens):
+        declarations = []
+        for declaration in tinycss2.parse_declaration_list(tokens, skip_whitespace=True, skip_comments=True):
+            if declaration.type != "declaration" or declaration.lower_name not in _SVG_PRESENTATION:
+                continue
+            value = tinycss2.serialize(declaration.value).strip()
+            if value and ";" not in value and _safe_svg_value(value):
+                declarations.append((declaration.lower_name, value, declaration.important))
+        return declarations
+
+    matcher = cssselect2.Matcher()
+    stylesheets = "\n".join(
+        node.text or "" for node in root.iter() if node.tag in ("style", f"{{{_SVG_NS}}}style")
+    )
+    for rule in tinycss2.parse_stylesheet(stylesheets, skip_whitespace=True, skip_comments=True):
+        if rule.type != "qualified-rule":
+            continue
+        try:
+            selectors = cssselect2.compile_selector_list(rule.prelude, namespaces={"svg": _SVG_NS})
+        except cssselect2.SelectorError:
+            continue
+        declarations = clean(rule.content)
+        for selector in selectors:
+            if declarations and selector.pseudo_element is None:
+                matcher.add_selector(selector, declarations)
+
+    result = {}
+    for element in cssselect2.ElementWrapper.from_xml_root(root).iter_subtree():
+        selected = {}
+        for _, _, _, declarations in matcher.match(element):
+            for name, value, important in declarations:
+                if important or not selected.get(name, ("", False))[1]:
+                    selected[name] = (value, important)
+        inline = element.etree_element.get("style")
+        if inline:
+            for name, value, important in clean(inline):
+                if important or not selected.get(name, ("", False))[1]:
+                    selected[name] = (value, important)
+        if selected:
+            result[element.etree_element] = ";".join(f"{key}:{value}" for key, (value, _) in selected.items())
+    return result
 
 
 def _safe_inline_image(value: str) -> bool:
@@ -5722,6 +5913,7 @@ def sanitize_svg(svg_str: str) -> str:
 
     if local_tag(root.tag) != "svg":
         raise CircuitError("ریشهٔ ورودی باید یک عنصر SVG باشد")
+    styles = _static_svg_styles(root) if re.search(r"<(?:\w+:)?style\b|\sstyle\s*=", text) else {}
     stack = [(root, 0)]
     while stack:
         node, depth = stack.pop()
@@ -5734,7 +5926,7 @@ def sanitize_svg(svg_str: str) -> str:
         href = node.get("href") or node.get(f"{{{_XLINK_NS}}}href") or ""
         attrs = {key: value for key, value in node.attrib.items()
                  if key in _SVG_ATTRS and _safe_svg_value(value)}
-        style = _safe_inline_style(node.get("style", ""))
+        style = styles.get(node)
         if style:
             attrs["style"] = style
         if not hyperlink and (_SVG_LOCAL_REF.fullmatch(href) or (node.tag == "image" and _safe_inline_image(href))):
@@ -5754,7 +5946,7 @@ def sanitize_svg(svg_str: str) -> str:
 
 
 def render_raw_svg(svg_code: str, dpi: int = 150) -> bytes:
-    return svg_to_png(sanitize_svg(svg_code), dpi=dpi)
+    return svg_to_png(sanitize_svg(svg_code), dpi=dpi, css_pixels=True)
 
 
 _DANGEROUS_TEX_CMDS = re.compile(
@@ -5984,11 +6176,8 @@ def _render_composite_with_info(code: str, dpi: int, allow_unsafe_python: bool,
     if not items:
         raise CircuitError("بلوک composite شامل هیچ آیتمی نیست")
 
-    plot_tags = {
-        "plot2d", "plot", "pgfplots", "plot3d", "plot3d-implicit", "implicit3d",
-        "plot-polar", "polar", "plot-multi", "multi", "plot-oblique", "oblique",
-        "mermaid", "flowchart", "fsm", "dot",
-    }
+    plots_mod = _try_import("engine_plots_3d")
+    plot_tags = getattr(plots_mod, "PLOT_FENCE_TAGS", frozenset())
     panels: List[Tuple[bytes, Optional[str], str, int, int]] = []
     warnings: List[str] = []
     input_pixels = 0
@@ -5997,11 +6186,8 @@ def _render_composite_with_info(code: str, dpi: int, allow_unsafe_python: bool,
         sub_code = str(it.get("code", ""))
         cap = str(it.get("caption", ""))
         try:
-            if tag in plot_tags:
-                plots_mod = _try_import("engine_plots_3d")
-                if plots_mod is None:
-                    raise CircuitError("موتور نمودار engine_plots_3d در دسترس نیست")
-                res = plots_mod.render(sub_code, tag, dpi=dpi, strict=True)
+            if tag in plot_tags and (tag != "tikz" or re.search(r"\\addplot|\\begin\{axis\}", sub_code)):
+                res = plots_mod.render(sub_code, tag, dpi=dpi, strict=True, allow_unsafe_python=allow_unsafe_python)
             else:
                 res = render_circuit(sub_code, tag, dpi=dpi, strict=True,
                                      allow_unsafe_python=allow_unsafe_python, _composite_depth=depth + 1)
@@ -6245,7 +6431,7 @@ def _vector_result(svg: str, dpi: float, kind: str, warnings: Optional[List[str]
         if dpi / 72 > scale:
             density = scale * 72 * 0.99
             notes.append(f"برای جا شدن تصویر PNG، وضوحِ نسخهٔ سازگار به {density:.0f} DPI تنظیم شد")
-    return RenderResult(svg_to_png(vector, density), kind, notes, meta or {}, vector)
+    return RenderResult(svg_to_png(vector, density, css_pixels=kind == "svg"), kind, notes, meta or {}, vector)
 
 
 _CIRCUIT_TAG_ALIASES = {
@@ -6390,13 +6576,26 @@ def render_circuit(
             svg = waveform_svg(result.waveforms(), result.title, unit, digital=True)
             return _vector_result(svg, dpi, kind, meta={"simulation": result})
         if kind == "spice-sim":
+            from circuit_spice import FrequencyResult
             from circuit_waveforms import Waveform, waveform_svg
 
             result = simulate_spice(code)
-            waves = [Waveform(name, result.time, values, result.units[name])
-                     for name, values in result.signals.items()]
-            return _vector_result(waveform_svg(waves, "تحلیل گذرای SPICE", "s"), dpi, kind,
-                                  meta={"simulation": result})
+            if isinstance(result, FrequencyResult):
+                waves = []
+                for name, values in result.signals.items():
+                    waves.append(Waveform(
+                        name, result.frequency, [20 * math.log10(max(abs(v), 1e-18)) for v in values], "dB",
+                    ))
+                    waves.append(Waveform(
+                        f"∠ {name}", result.frequency, [math.degrees(math.atan2(v.imag, v.real)) for v in values], "°",
+                    ))
+                svg = waveform_svg(waves, "تحلیل فرکانسی SPICE", "Hz", log_x=True)
+            else:
+                waves = [Waveform(name, result.time, values, result.units[name])
+                         for name, values in result.signals.items()]
+                notes = [f"{name} = {value:.6g}" for name, value in result.measurements.items()]
+                svg = waveform_svg(waves, "تحلیل گذرای SPICE", "s", notes=notes)
+            return _vector_result(svg, dpi, kind, meta={"simulation": result})
         if kind == "phasor":
             src = build_phasor_svg(code, 760 if width is None else width, 380 if height is None else height)
             return _vector_result(src, dpi, kind)

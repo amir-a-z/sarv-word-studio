@@ -14,6 +14,8 @@ from circuit_waveforms import Waveform
 
 
 _BITWISE = {"AND", "NAND", "OR", "NOR", "XOR", "XNOR", "BUF", "NOT", "SCHMITT", "TRI"}
+VECTOR_GATES = _BITWISE | {"PACK", "DFF", "LATCH", "MUX2", "MUX4", "MUX8", "TRI8"}
+VECTOR_CONTROL_PINS = {"CLK", "EN", "RST_N", "S", "S0", "S1", "S2"}
 _CLOCKED = {"DFF", "SRFF", "JKFF", "TFF", "COUNTER", "SHIFTREG"}
 _SUPPORTED = _BITWISE | _CLOCKED | {
     "BIT", "PACK", "LATCH", "MV_BI", "MUX2", "MUX4", "MUX8", "DEMUX4",
@@ -187,7 +189,6 @@ def simulate_logic(code: str) -> LogicResult:
 
     values = {(None, name): "X" * bus_width(name) for name in program.inputs}
     widths = {key: len(bits) for key, bits in values.items()}
-    declared = set(widths)
     offsets: list[int] = []
     inputs: list[dict[str, tuple[int | None, str]]] = []
     subscribers: dict[tuple[int | None, str], set[int]] = defaultdict(set)
@@ -210,34 +211,6 @@ def simulate_logic(code: str) -> LogicResult:
             aliased = rec["outs"][i] if i < len(rec["outs"]) else f"{ident}.{pin}"
             width = max(bus_width(aliased), bus_width(f"{ident}.{pin}"))
             widths[idx, pin] = width
-            if aliased in program.buses or f"{ident}.{pin.lower()}" in program.buses:
-                declared.add((idx, pin))
-
-    def width_of(key: tuple[int | None, str]) -> int:
-        if key in widths:
-            return widths[key]
-        return len(get_constant(key[1]))
-
-    # Vector gates infer a common width from declared outputs and upstream vectors.
-    pending_widths = set(range(len(program.statements)))
-    while pending_widths:
-        idx = pending_widths.pop()
-        rec = program.statements[idx]
-        fn = rec["fname"]
-        if fn not in _BITWISE | {"PACK", "DFF", "LATCH", "MUX2", "MUX4", "MUX8", "TRI8"}:
-            continue
-        members = [width_of(key) for pin, key in inputs[idx].items()
-                   if pin not in {"CLK", "EN", "RST_N", "S", "S0", "S1", "S2"}]
-        for pin in rec["output_pins"]:
-            key = idx, pin
-            inferred = sum(members) if fn == "PACK" else max([widths[key], *members])
-            if inferred > 64:
-                raise CircuitError("عرض باس منطقی بیش از ۶۴ بیت است")
-            if inferred != widths[key]:
-                if key in declared:
-                    raise CircuitError(f"عرض سیگنال «{rec['id']}.{pin}» با عرض باس تعریف‌شده سازگار نیست")
-                widths[key] = inferred
-                pending_widths.update(subscribers[key])
     for key, width in widths.items():
         values[key] = "X" * width
 

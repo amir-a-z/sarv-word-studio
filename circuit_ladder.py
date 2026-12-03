@@ -13,8 +13,9 @@ from circuit_waveforms import Waveform
 
 _NO = {"CONTACT_NO", "PB_NO", "TD_NO", "SWITCH", "PUSH"}
 _NC = {"CONTACT_NC", "PB_NC", "TD_NC", "SWITCH_NC"}
-_OUTPUTS = {"COIL", "LAMP", "SET", "RESET", "TON", "TOF", "TP", "CTU"}
 _TIMER_TYPES = {"TON", "TOF", "TP"}
+_COUNTER_TYPES = {"CTU", "CTD"}
+_OUTPUTS = {"COIL", "LAMP", "SET", "RESET"} | _TIMER_TYPES | _COUNTER_TYPES
 
 
 @dataclass(frozen=True)
@@ -37,20 +38,21 @@ class _State:
     start: int | None = None
     previous: bool = False
     count: int = 0
+    initial_count: int = 0
 
 
 def _operand(kind: str, argument: str) -> tuple[str, int]:
     label, _, amount = argument.partition(",")
     name = label.strip()
-    if not name or (kind in _TIMER_TYPES | {"CTU"} and not amount.strip()):
+    if not name or (kind in _TIMER_TYPES | _COUNTER_TYPES and not amount.strip()):
         raise CircuitError(f"عملوند «{kind}({argument})» نامعتبر است")
     if kind in _TIMER_TYPES:
         preset = time_ticks(amount, "ms")
         if preset == 0:
             raise CircuitError(f"زمان {kind} باید مثبت باشد")
-    elif kind == "CTU":
+    elif kind in _COUNTER_TYPES:
         if not re.fullmatch(r"[1-9]\d{0,6}", amount.strip()):
-            raise CircuitError("CTU به تعداد صحیح و مثبت نیاز دارد")
+            raise CircuitError(f"{kind} به تعداد صحیح و مثبت نیاز دارد")
         preset = int(amount)
     else:
         if amount:
@@ -68,8 +70,8 @@ def simulate_ladder(code: str) -> LadderResult:
     if any(key != "SCAN" for key in scene.settings):
         raise CircuitError("SCAN باید یک فاصلهٔ زمانی داشته باشد")
     scan = time_ticks(scene.settings.get("SCAN", "10"), "ms")
-    if scan <= 0 or scene.run % scan or scene.run // scan > 10_000:
-        raise CircuitError("RUN باید مضرب مثبت SCAN باشد و به بیش از ۱۰٬۰۰۰ اسکن نیاز نداشته باشد")
+    if scan <= 0 or scene.run // scan > 10_000:
+        raise CircuitError("SCAN باید مثبت باشد و RUN به بیش از ۱۰٬۰۰۰ اسکن نیاز نداشته باشد")
 
     instructions = []
     output_names: list[str] = []
@@ -92,10 +94,11 @@ def simulate_ladder(code: str) -> LadderResult:
                             raise CircuitError(f"دستور خروجی PLC «{kind}({name})» باید انتهای مسیر پله باشد")
                         if name not in output_names:
                             output_names.append(name)
-                        if kind in _TIMER_TYPES | {"CTU"}:
+                        if kind in _TIMER_TYPES | _COUNTER_TYPES:
                             if name in instances:
                                 raise CircuitError(f"نمونهٔ تایمر یا شمارنده «{name}» تکراری است")
-                            instances[name] = _State()
+                            initial_count = preset if kind == "CTD" else 0
+                            instances[name] = _State(count=initial_count, initial_count=initial_count)
                     else:
                         contacts.add(name)
                     elements.append((kind, name, preset))
@@ -132,13 +135,17 @@ def simulate_ladder(code: str) -> LadderResult:
             if power:
                 memory[name] = False
                 if name in instances:
-                    instances[name] = _State()
+                    initial_count = instances[name].initial_count
+                    instances[name] = _State(count=initial_count, initial_count=initial_count)
         else:
             state = instances[name]
             rising = power and not state.previous
             if kind == "CTU":
                 state.count += int(rising)
                 memory[name] = state.count >= preset
+            elif kind == "CTD":
+                state.count = max(0, state.count - int(rising))
+                memory[name] = state.count == 0
             elif kind == "TON":
                 if rising:
                     state.start = now
@@ -160,7 +167,7 @@ def simulate_ladder(code: str) -> LadderResult:
             state.previous = power
         return power
 
-    ticks = range(0, scene.run + 1, scan)
+    ticks = list(range(0, scene.run + 1, scan))
     for now in ticks:
         while stimulus_index < len(stimulus) and stimulus[stimulus_index][0] <= now:
             for name, value in stimulus[stimulus_index][1].items():
@@ -176,6 +183,11 @@ def simulate_ladder(code: str) -> LadderResult:
                         branch = execute(kind, name, preset, branch, now)
                     branch_results.append(branch)
                 power = any(branch_results)
+        for name in watched:
+            samples[name].append(memory[name])
+    if ticks[-1] < scene.run:
+        # A partial final scan interval holds the last values without processing another scan.
+        ticks.append(scene.run)
         for name in watched:
             samples[name].append(memory[name])
     return LadderResult(program.title or "اجرای منطق PLC", tuple(t / 1000 for t in ticks),

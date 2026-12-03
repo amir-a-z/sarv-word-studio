@@ -3033,12 +3033,13 @@ function renderResult(res, savedContent){
   }
   S.lastFile = res.filepath || "";
   btnOpen.style.display = S.lastFile ? "block" : "none";
-  showToast("فایل Word با موفقیت ساخته و ذخیره شد.");
   const warns = res.warnings || [], errs = res.errors || [], unsup = res.unsupported_blocks || [];
+  const missing = errs.length + unsup.length;
+  showToast(missing ? "فایل Word ذخیره شد و بعضی بلوک‌ها رندر نشدند." : "فایل Word با موفقیت ذخیره شد.");
   const mode = (errs.length || warns.length || unsup.length) ? "warn" : "ok";
   setStatus(mode, (st) => {
-    st.appendChild(el("div", "title", errs.length
-      ? "فایل ساخته شد، اما " + errs.length + " بلوک رندر نشد (محتوای آن‌ها در سند حفظ شده است)."
+    st.appendChild(el("div", "title", missing
+      ? "فایل ساخته شد و " + missing + " مورد در رندر به بررسی نیاز دارد."
       : "فایل Word با موفقیت تولید شد."));
     if (res.filepath) st.appendChild(el("div", "mono", res.filepath));
     if (res.processing_summary) st.appendChild(el("div", "", res.processing_summary));

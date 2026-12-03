@@ -87,7 +87,7 @@ def _draw_symbol(svg, kind: str, tag: str, x: float, y: float) -> None:
 
 def parse_pid(code: str):
     """Parse equipment and instrument declarations and route process and signal links."""
-    from engine_circuit import BlockBox, Schematic, Svg, _number, _route_block_connection
+    from engine_circuit import BlockBox, Schematic, Svg, _crosses_block, _number, _route_block_connection
 
     sch = Schematic()
     equipment: dict[str, _Equipment] = {}
@@ -185,23 +185,23 @@ def parse_pid(code: str):
         box = bounds[name]
         end = box.anchor(side, offset)
         cx, cy = box.anchor("center")
-        if side in {"east", "west"}:
-            inner = cx + (18 if side == "east" else -18), (end[1] + cy) / 2
-            elbow = inner[0], end[1]
-        else:
-            inner = (end[0] + cx) / 2, cy + (15 if side == "south" else -15)
-            elbow = end[0], inner[1]
-        return end, [inner, elbow, (elbow[0], end[1]) if side in {"east", "west"} else (end[0], elbow[1]), end]
+        elbow = (cx, end[1]) if side in {"east", "west"} else (end[0], cy)
+        # Symbols are painted over the leads. Starting at the center guarantees
+        # contact even when the offset puts the outer port beyond a round icon.
+        return end, [(cx, cy), elbow]
 
     for link, a, b in pipes:
         start, lead_a = port_at(a)
         end, lead_b = port_at(b)
         if start == end:
             raise CircuitError(f"ابتدا و انتهای خط «{link.source}» یکی است")
-        routed, label_at, anchor = _route_block_connection(start, a[1], end, b[1], list(bounds.values()))
+        obstacles = list(bounds.values())
+        routed, label_at, anchor = _route_block_connection(start, a[1], end, b[1], obstacles)
+        if _crosses_block(routed, obstacles):
+            sch.notes.append(f"مسیر آزاد بین «{link.source}» و «{link.target}» پیدا نشد")
         signal = link.kind == "signal"
         # Include the symbol leads so the printed lines touch the equipment.
-        path = [*lead_a[:-1], *routed, *reversed(lead_b[:-1])]
+        path = [*lead_a, *routed, *reversed(lead_b)]
         sch.add_wire(path, no_junction=True, dashed=signal, arrow_mid=link.direction,
                      sw=1.5 if signal else 2.4, color="#775689" if signal else "#24394d")
         if link.label:

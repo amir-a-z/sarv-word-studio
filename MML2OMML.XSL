@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="UTF-8" ?>
 <xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform" xmlns:mml="http://www.w3.org/1998/Math/MathML"
-	xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+	xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"
+	xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
   <xsl:output method="xml" encoding="UTF-8" />
 
 
@@ -973,6 +974,12 @@
       <xsl:with-param name="ndCur" select="$ndCur" />
       <xsl:with-param name="fNor" select="$fNor" />
     </xsl:call-template>
+    <xsl:if test="$ndCur">
+      <xsl:variable name="ink" select="$ndCur/ancestor-or-self::*[@mathcolor][1]/@mathcolor" />
+      <xsl:if test="string-length($ink)=6">
+        <w:rPr><w:color w:val="{$ink}" /></w:rPr>
+      </xsl:if>
+    </xsl:if>
   </xsl:template>
 
   <!-- %%Template: CreateMathRPR
