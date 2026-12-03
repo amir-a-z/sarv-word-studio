@@ -1776,6 +1776,7 @@ class WordDocumentBuilder:
                     set_paragraph_rtl(p)
                 else:
                     set_paragraph_ltr(p)
+                p.paragraph_format.keep_with_next = True
                 p.paragraph_format.space_before = Pt(12 if level == 1 else 9)
                 p.paragraph_format.space_after = Pt(4)
                 sz = {1: 16.0, 2: 14.5, 3: 13.0, 4: 12.0}.get(level, 12.5)

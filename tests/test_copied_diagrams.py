@@ -86,7 +86,9 @@ class CopiedDiagramTests(unittest.TestCase):
                 self.assertIsNone(doc.testzip())
                 xml = doc.read("word/document.xml")
                 self.assertGreaterEqual(xml.count(b"svgBlip"), 2)
-                self.assertIsNotNone(ElementTree.fromstring(xml).find(
+                root = ElementTree.fromstring(xml)
+                self.assertIsNotNone(root.find(".//{http://schemas.openxmlformats.org/wordprocessingml/2006/main}keepNext"))
+                self.assertIsNotNone(root.find(
                     ".//{http://schemas.openxmlformats.org/officeDocument/2006/math}oMath"
                 ))
                 self.assertNotIn(b"flowchart LR", xml)
