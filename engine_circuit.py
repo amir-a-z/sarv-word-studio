@@ -21,6 +21,7 @@ import base64
 import builtins as _builtins
 import functools
 import heapq
+from itertools import combinations
 import html
 import importlib
 import json
@@ -38,9 +39,13 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 from xml.etree import ElementTree as ET
 
+from circuit_errors import CircuitError, RasterizationError, SecurityError
+from circuit_spice import expand_spice, load_spice, node_key, simulate_spice, spice_number, spice_tokens
+
 __version__ = "4.0.0"
 __all__ = [
     "CircuitEngine",
+    "simulate_spice",
     "CIRCUIT_FENCE_TAGS",
     "CircuitError",
     "SecurityError",
@@ -88,18 +93,6 @@ _GET_DISPLAY = getattr(_bidi_algo, "get_display", None)
 # ----------------------------------------------------------------------------
 # ۲. استثناها و اعتبارسنجی خروجی PNG
 # ----------------------------------------------------------------------------
-class CircuitError(RuntimeError):
-    """خطای سطح موتور مدار."""
-
-
-class SecurityError(CircuitError):
-    """خطای امنیتی هنگام مسدودسازی کد یا دستور ناامن."""
-
-
-class RasterizationError(CircuitError):
-    """خطای تبدیل SVG به تصویر PNG."""
-
-
 _MAX_RASTER_SIDE = 16_384
 _MAX_RASTER_PIXELS = 32_000_000
 _MAX_SVG_CHARS = 12_000_000
@@ -1776,6 +1769,8 @@ TWO_PIN: Dict[str, Callable[..., Tuple[float, float, float, float]]] = {
     "AC": lambda s, a, b, dash=None, mirror=False: _d_source(s, a, b, "AC", dash, mirror),
     "I": lambda s, a, b, dash=None, mirror=False: _d_source(s, a, b, "I", dash, mirror),
     "PULSE": lambda s, a, b, dash=None, mirror=False: _d_source(s, a, b, "PULSE", dash, mirror),
+    "BV": lambda s, a, b, dash=None, mirror=False: _d_source(s, a, b, "VCVS", dash, mirror),
+    "BI": lambda s, a, b, dash=None, mirror=False: _d_source(s, a, b, "VCCS", dash, mirror),
     "VCVS": lambda s, a, b, dash=None, mirror=False: _d_source(s, a, b, "VCVS", dash, mirror),
     "VCCS": lambda s, a, b, dash=None, mirror=False: _d_source(s, a, b, "VCCS", dash, mirror),
     "CCVS": lambda s, a, b, dash=None, mirror=False: _d_source(s, a, b, "CCVS", dash, mirror),
@@ -1903,7 +1898,7 @@ class _Local:
 # ----------------------------------------------------------------------------
 # ۱۰. کتابخانهٔ المان‌های چندپینه (ترانزیستور، آپ‌امپ، ترانس، کنترل، گیت و آی‌سی)
 # ----------------------------------------------------------------------------
-def _m_bjt(loc: _Local, pnp: bool):
+def _m_bjt(loc: _Local, pnp: bool, substrate: bool = False):
     loc.L(-16, 0, -6, 0)
     loc.L(-6, -12, -6, 12, sw=3.0)
     loc.L(-6, -6, 8, -14)
@@ -1916,6 +1911,9 @@ def _m_bjt(loc: _Local, pnp: bool):
     loc.pin("B", -16, 0)
     loc.pin("C", 8, -14, stub=8, dy=-1)
     loc.pin("E", 8, 14, stub=8, dy=1)
+    if substrate:
+        loc.L(4, 0, 13, 0, dash="3 2")
+        loc.pin("SUB", 13, 0, stub=12, dx=1)
     loc.pins["collector"], loc.pins["base"], loc.pins["emitter"] = loc.pins["C"], loc.pins["B"], loc.pins["E"]
 
 
@@ -2517,10 +2515,16 @@ def add_multi(
     yscale: float = 1.0,
     *,
     bulk: bool = False,
+    substrate: bool = False,
+    maker: Optional[Callable[[_Local], None]] = None,
 ) -> Comp:
     kind_u = kind.upper()
     loc = _Local(Svg(10, 10), center[0], center[1], rot=rot, xscale=xscale, yscale=yscale)
-    if bulk and kind_u in ("NMOS", "PMOS"):
+    if maker is not None:
+        maker(loc)
+    elif substrate and kind_u in ("NPN", "PNP"):
+        _m_bjt(loc, pnp=kind_u == "PNP", substrate=True)
+    elif bulk and kind_u in ("NMOS", "PMOS"):
         _m_fet(loc, p_ch=kind_u == "PMOS", bulk=True)
     elif kind_u in GATE_SHAPES:
         _m_gate(loc, kind_u, nin)
@@ -4436,7 +4440,7 @@ def parse_logic(text: str) -> Schematic:
 # ۱۵. پارسر ارتقایافتهٔ SPICE Netlist (ادامهٔ خط +، .model، منابع ۴گرهی، ترانس K و زمین بدون برخورد)
 # ----------------------------------------------------------------------------
 SPICE_TWO: Dict[str, str] = {
-    "R": "R", "C": "C", "L": "L", "D": "D", "V": "V", "I": "I",
+    "R": "R", "C": "C", "L": "L", "D": "D", "V": "V", "I": "I", "B": "V",
     "S": "SWITCH", "Z": "DIAC",
 }
 SPICE_CTRL4: Dict[str, str] = {"E": "VCVS", "G": "VCCS"}
@@ -4453,117 +4457,65 @@ _PMOS_HINTS = re.compile(r"\b(pmos|pfet|irf9\d+|bs250|vp\d+|fdp\d*p)\b", re.I)
 _PJFET_HINTS = re.compile(r"\b(pjfet|j17[4-7]|2n546[0-2])\b", re.I)
 
 
-def _merge_spice_lines(netlist: str) -> List[Tuple[int, str]]:
-    """Merge SPICE continuations and preserve source line numbers."""
-    merged: List[Tuple[int, str]] = []
-    for line_no, raw in enumerate((netlist or "").splitlines(), 1):
-        s = raw.split(";", 1)[0].strip()
-        if not s or s.startswith("*"):
-            continue
-        if s.startswith("+"):
-            if not merged:
-                raise CircuitError(f"خط {line_no} SPICE: خط ادامه دستور قبلی ندارد")
-            start, previous = merged[-1]
-            merged[-1] = (start, previous + " " + s[1:].strip())
+def _draw_spice_control(loc: _Local, kind: str) -> None:
+    loc.pin("C+", -24, -10, stub=14, dx=-1)
+    loc.pin("C-", -24, 10, stub=14, dx=-1)
+    loc.L(-24, -10, -20, -10)
+    loc.L(-24, 10, -20, 10)
+    loc.T(-20, -15, "+", size=9)
+    loc.T(-20, 22, "−", size=9)
+    loc.pin("+", 9, -30)
+    loc.pin("-", 9, 30)
+    if kind == "SWITCH":
+        loc.L(9, -30, 9, -9)
+        loc.CIRC(9, -7, 2, fill="white")
+        loc.L(9, 9, 20, -5)
+        loc.CIRC(9, 9, 2, fill="white")
+        loc.L(9, 11, 9, 30)
+    else:
+        loc.P([(9, -15), (22, 0), (9, 15), (-4, 0)], close=True)
+        loc.L(9, -30, 9, -15)
+        loc.L(9, 15, 9, 30)
+        if kind == "VCCS":
+            loc.L(9, -7, 9, 7)
+            loc.ARROW((9, 7), math.pi / 2, length=5)
         else:
-            merged.append((line_no, s))
-    return merged
+            loc.T(9, -2, "+", size=9)
+            loc.T(9, 9, "−", size=9)
 
 
-def _spice_split_tokens(line: str) -> List[str]:
-    """توکن‌ایز خط SPICE با حفظ پرانتزها مانند `SIN(0 10 1k)` به‌عنوان یک توکن."""
-    toks: List[str] = []
-    buf: List[str] = []
-    depth = 0
-    for ch in line:
-        if ch == "(":
-            depth += 1
-            buf.append(ch)
-        elif ch == ")":
-            depth = max(0, depth - 1)
-            buf.append(ch)
-        elif ch.isspace() and depth == 0:
-            if buf:
-                toks.append("".join(buf))
-                buf.clear()
-        else:
-            buf.append(ch)
-    if buf:
-        toks.append("".join(buf))
-    return toks
-
-
-def parse_spice(netlist: str) -> Schematic:
-    """
-    پارسر ارتقایافتهٔ SPICE Netlist (نسخه 4.0):
-      - پشتیبانی از ادامهٔ خط با `+` و دستورات `.model`
-      - تشخیص خودکار قطبیت `PNP`/`PMOS`/`PJFET` و دیودهای `ZENER`/`LED`/`SCHOTTKY`
-      - پشتیبانی دقیق از منابع وابستهٔ ۴گرهی (`E`, `G`) و جریان-کنترل (`H`, `F`)
-      - پشتیبانی از ترانسفورماتور و کوپلاژ مغناطیسی (`K1 L1 L2 0.99`)
-      - جانمایی هوشمند نماد زمین بدون برخورد با بدنهٔ قطعات
-    """
-    sch = Schematic()
-    lines = _merge_spice_lines(netlist)
-    models: Dict[str, str] = {}
-    pending_couplings: List[Tuple[int, str, str, str]] = []
-    records: List[Tuple[int, str]] = []
-    subckt_depth = 0
-    in_control = False
-    for line_no, line in lines:
-        directive = line.split(None, 1)[0].casefold()
-        if directive == ".control":
-            in_control = True
-        elif directive == ".endc":
-            in_control = False
-        elif in_control:
-            continue
-        elif directive == ".subckt":
-            if subckt_depth == 0:
-                sch.notes.append(f"خط {line_no} SPICE: تعریف زیرمدار در شماتیک اصلی وارد نمی‌شود")
-            subckt_depth += 1
-        elif directive == ".ends":
-            subckt_depth = max(0, subckt_depth - 1)
-        elif subckt_depth:
-            continue
-        elif directive == ".end":
-            break
-        elif directive == ".model":
-            match = re.match(r"^\.model\s+(\S+)\s+([A-Za-z0-9_]+)", line, re.I)
-            if not match:
-                raise CircuitError(f"خط {line_no} SPICE: تعریف .model ناقص است")
-            models[match[1].casefold()] = match[2].upper()
-        elif directive == ".title":
-            sch.title = line[len(".title"):].strip()
-        elif directive in (".include", ".inc", ".lib"):
-            sch.notes.append(f"خط {line_no} SPICE: بارگذاری {directive} پشتیبانی نمی‌شود")
-        elif not directive.startswith("."):
-            records.append((line_no, line))
-    if subckt_depth or in_control:
-        raise CircuitError("بخش .subckt یا .control در نت‌لیست SPICE بسته نشده است")
-
-    def node_key(name: str) -> str:
-        key = name.casefold()
-        return "0" if key == "gnd" else key
-
+def parse_spice(netlist: str, *, model_files: Optional[Dict[str, str]] = None) -> Schematic:
+    """Draw a flattened SPICE schematic using the same model input as the simulator."""
+    source = load_spice(netlist, model_files, allow_missing_files=True)
+    expanded = expand_spice(source)
+    sch = Schematic(title=expanded.title, notes=list(source.notes))
+    models = expanded.model_types
+    pending_couplings: List[Tuple[str, str, str, str]] = []
+    current_controls: List[Tuple[str, str, str]] = []
     item_by_u: Dict[str, Dict[str, Any]] = {}
 
-    for idx, (line_no, line) in enumerate(records):
-        name, *rest = _spice_split_tokens(line)
-        letter = name[0].upper()
+    for row in expanded.records:
+        raw_name, *rest = spice_tokens(row.text)
+        letter = raw_name[0].upper()
+        name = raw_name[2:] if raw_name[1:2] == ":" else raw_name
         cid = name.upper()
-        if idx == 0 and len(rest) < 2 and not re.search(r"\d", name) and letter != "K":
-            sch.title = sch.title or line
-            continue
+        line_no = row.where
         if letter == "K":
-            if len(rest) != 3:
-                raise CircuitError(f"خط {line_no} SPICE: {name} به دو سلف و ضریب کوپلاژ نیاز دارد")
-            pending_couplings.append((line_no, rest[0].upper(), rest[1].upper(), rest[2]))
+            if len(rest) < 3:
+                raise CircuitError(f"خط {line_no} SPICE: {name} به دست‌کم دو سلف و ضریب کوپلاژ نیاز دارد")
+            inductors = [item[2:].upper() if item.startswith("L:") else item.upper() for item in rest[:-1]]
+            if len(set(inductors)) != len(inductors):
+                raise CircuitError(f"خط {line_no} SPICE: نام سلف در {name} تکراری است")
+            try:
+                if not 0 < abs(spice_number(rest[-1])) <= 1:
+                    raise ValueError
+            except ValueError as exc:
+                if not (rest[-1].startswith("{") and rest[-1].endswith("}")):
+                    raise CircuitError(f"خط {line_no} SPICE: ضریب کوپلاژ {name} نامعتبر است") from exc
+            pending_couplings.extend((line_no, l1, l2, rest[-1]) for l1, l2 in combinations(inductors, 2))
             continue
         if letter not in SPICE_TWO and letter not in SPICE_MULTI and letter not in SPICE_CTRL4 and letter not in SPICE_CTRL_I:
-            if idx == 0 and not re.search(r"\d", name) and letter != "X":
-                sch.title = sch.title or line
-            else:
-                sch.notes.append(f"خط {line_no} SPICE: قطعهٔ «{name}» پشتیبانی نمی‌شود")
+            sch.notes.append(f"خط {line_no} SPICE: قطعهٔ «{name}» پشتیبانی نمی‌شود")
             continue
         if cid in item_by_u:
             raise CircuitError(f"خط {line_no} SPICE: نام قطعهٔ «{name}» تکراری است")
@@ -4575,13 +4527,20 @@ def parse_spice(netlist: str) -> Schematic:
             if letter in SPICE_CTRL4 and len(rest) > 2 and re.match(
                 r"^(?:VALUE|POLY|TABLE|LAPLACE|FREQ)\b", rest[2], re.I
             ):
-                sch.notes.append(f"خط {line_no} SPICE: منبع رفتاری «{name}» پشتیبانی نمی‌شود")
-                continue
-            if len(rest) < 5:
-                raise CircuitError(f"خط {line_no} SPICE: {name} به ۴ گره و مقدار یا مدل نیاز دارد")
-            kind = SPICE_CTRL4.get(letter, "SWITCH")
-            control = f"V({rest[2]},{rest[3]})"
-            value = f"{' '.join(rest[4:])} {'·' if letter != 'S' else ';'} {control}"
+                kind = SPICE_CTRL4[letter]
+                if re.fullmatch(r"POLY\(\d+\)", rest[2], re.I):
+                    pairs = 2 * int(rest[2][5:-1])
+                    if pairs <= 0 or len(rest) <= 3 + pairs:
+                        raise CircuitError(f"خط {line_no} SPICE: پایه‌های کنترلی {name} ناقص است")
+                    nodes = rest[:2] + rest[3:3 + pairs]
+                    pnames = ("+", "-") + tuple(f"C{i + 1}{sign}" for i in range(pairs // 2) for sign in "+-")
+                    value = " ".join((rest[2], *rest[3 + pairs:]))
+            else:
+                if len(rest) < 5:
+                    raise CircuitError(f"خط {line_no} SPICE: {name} به ۴ گره و مقدار یا مدل نیاز دارد")
+                kind = SPICE_CTRL4.get(letter, "SWITCH")
+                nodes, value = rest[:4], " ".join(rest[4:])
+                pnames = ("+", "-", "C+", "C-")
         elif letter in SPICE_CTRL_I:
             if letter == "F" and len(rest) == 3:
                 kind = "FUSE"  # Legacy two-terminal fuse syntax.
@@ -4589,7 +4548,13 @@ def parse_spice(netlist: str) -> Schematic:
                 if len(rest) < 4 or not rest[2].upper().startswith("V"):
                     raise CircuitError(f"خط {line_no} SPICE: {name} به نام منبع ولتاژ کنترل و ضریب نیاز دارد")
                 kind = SPICE_CTRL_I[letter]
-                value = f"{' '.join(rest[3:])} · I({rest[2]})"
+                value = " ".join(rest[3:])
+                ref = rest[2][2:] if rest[2].startswith(("V:", "v:")) else rest[2]
+                current_controls.append((line_no, cid, ref.upper()))
+        elif letter == "B":
+            if len(rest) < 3 or not re.match(r"[VI]\s*=", value, re.I):
+                raise CircuitError(f"خط {line_no} SPICE: {name} به عبارت V= یا I= نیاز دارد")
+            kind = "B" + value[0].upper()
         elif letter in SPICE_MULTI:
             kind, pnames = SPICE_MULTI[letter]
             npins = len(pnames)
@@ -4603,7 +4568,8 @@ def parse_spice(netlist: str) -> Schematic:
                 npins += 1
             if letter == "Q" and len(rest) >= 5 and rest[4].casefold() in models and rest[3].casefold() not in models:
                 if node_key(rest[3]) != node_key(rest[2]):
-                    sch.notes.append(f"خط {line_no} SPICE: پایهٔ زیرلایهٔ {name} در نماد BJT رسم نمی‌شود")
+                    pnames += ("SUB",)
+                    nodes.append(rest[3])
                 npins += 1
             model = rest[npins] if len(rest) > npins else ""
             value = " ".join(rest[npins:])
@@ -4641,18 +4607,35 @@ def parse_spice(netlist: str) -> Schematic:
         detail = f" ({sch.notes[0]})" if sch.notes else ""
         raise CircuitError("نت‌لیست SPICE قطعهٔ قابل‌رسم ندارد" + detail)
 
-    couplings: List[Tuple[str, str, str]] = []
-    coupled_secondaries: Dict[str, str] = {}
-    coupled_primaries: Set[str] = set()
+    couplings: Dict[Tuple[str, str], str] = {}
+    coil_graph: Dict[str, Set[str]] = {}
     for line_no, l1, l2, value in pending_couplings:
-        if l1 == l2 or any(item_by_u.get(name, {}).get("letter") != "L" for name in (l1, l2)):
-            raise CircuitError(f"خط {line_no} SPICE: کوپلاژ باید بین دو سلف متمایز و تعریف‌شده باشد")
-        if any(name in coupled_primaries or name in coupled_secondaries for name in (l1, l2)):
-            sch.notes.append(f"خط {line_no} SPICE: کوپلاژ بیش از دو سیم‌پیچ پشتیبانی نمی‌شود")
+        if any(item_by_u.get(name, {}).get("letter") != "L" for name in (l1, l2)):
+            raise CircuitError(f"خط {line_no} SPICE: کوپلاژ باید بین سلف‌های تعریف‌شده باشد")
+        pair = tuple(sorted((l1, l2)))
+        if pair in couplings:
+            raise CircuitError(f"خط {line_no} SPICE: کوپلاژ {l1} و {l2} تکراری است")
+        couplings[pair] = value
+        coil_graph.setdefault(l1, set()).add(l2)
+        coil_graph.setdefault(l2, set()).add(l1)
+
+    groups: Dict[str, List[str]] = {}
+    member_to_primary: Dict[str, str] = {}
+    for primary in coil_graph:
+        if primary in member_to_primary:
             continue
-        couplings.append((l1, l2, value))
-        coupled_secondaries[l2] = l1
-        coupled_primaries.add(l1)
+        group = [primary]
+        member_to_primary[primary] = primary
+        for member in group:
+            for neighbor in sorted(coil_graph[member]):
+                if neighbor not in member_to_primary:
+                    member_to_primary[neighbor] = primary
+                    group.append(neighbor)
+        groups[primary] = group
+
+    for line_no, _, control in current_controls:
+        if item_by_u.get(control, {}).get("letter") != "V":
+            raise CircuitError(f"خط {line_no} SPICE: منبع حس جریان {control} تعریف نشده است")
 
     nets_of: Dict[str, List[int]] = {}
     for idx, it in enumerate(items):
@@ -4685,24 +4668,25 @@ def parse_spice(netlist: str) -> Schematic:
         ra, rb = rank.get(it["nodes"][0], 0), rank.get(it["nodes"][-1], 0)
         it["col"] = (ra + rb) / 2.0
         cid_u = it["cid"].upper()
-        it["vert"] = (ra == rb) or (cid_u in coupled_primaries) or (cid_u in coupled_secondaries)
+        it["vert"] = (ra == rb) or (cid_u in member_to_primary)
 
     cols: Dict[float, List[Dict[str, Any]]] = {}
     for it in items:
-        if it["cid"].upper() in coupled_secondaries:
+        if member_to_primary.get(it["cid"].upper(), it["cid"].upper()) != it["cid"].upper():
             continue
         cols.setdefault(it["col"], []).append(it)
 
-    X_SP, Y_SP = 200.0, 140.0
     pos: Dict[str, Pt] = {}
+    column_x = 0.0
     for col in sorted(cols):
         lst = sorted(cols[col], key=lambda i: (rank.get(i["nodes"][0], 0), i["cid"]))
+        max_coils = max(len(groups.get(it["cid"].upper(), ())) for it in lst)
         for r_i, it in enumerate(lst):
-            pos[it["cid"]] = (col * X_SP, (r_i - (len(lst) - 1) / 2.0) * Y_SP)
-
-    for l2, l1 in coupled_secondaries.items():
-        px, py = pos[item_by_u[l1]["cid"]]
-        pos[item_by_u[l2]["cid"]] = (px + 72.0, py)
+            cy = (r_i - (len(lst) - 1) / 2.0) * 156.0
+            pos[it["cid"]] = (column_x, cy)
+            for i, coil in enumerate(groups.get(it["cid"].upper(), ())[1:], 1):
+                pos[item_by_u[coil]["cid"]] = (column_x + i * 120.0, cy)
+        column_x += 205.0 + max(0, max_coils - 1) * 120.0
 
     nets: Dict[str, List[Tuple[Pt, str, str]]] = {}
     comp_by_u: Dict[str, Comp] = {}
@@ -4711,15 +4695,22 @@ def parse_spice(netlist: str) -> Schematic:
         cx, cy = pos[it["cid"]]
         if it["pins"]:
             pnames = it["pins"]
-            c = add_multi(sch, it["kind"], (cx, cy), cid=it["cid"], label=it["cid"],
-                          value=it["value"], bulk=("B" in pnames and it["letter"] == "M"))
+            if it["letter"] in SPICE_CTRL4 or it["letter"] == "S":
+                kind = it["kind"]
+                draw = (lambda loc: _draw_spice_control(loc, kind)) if len(pnames) == 4 else make_ic(
+                    kind, pins_left=list(pnames[2:]), pins_right=["+", "-"], title=kind,
+                )
+                c = add_multi(sch, kind, (cx, cy), cid=it["cid"], label=it["cid"],
+                              value=it["value"], maker=draw)
+            else:
+                c = add_multi(sch, it["kind"], (cx, cy), cid=it["cid"], label=it["cid"],
+                              value=it["value"], bulk=("B" in pnames and it["letter"] == "M"),
+                              substrate=("SUB" in pnames))
             comp_by_u[it["cid"].upper()] = c
             for pname, nd in zip(pnames, it["nodes"]):
                 nets.setdefault(nd, []).append((c.pins[pname], it["cid"], pname))
         else:
             p1, p2 = ((cx, cy - 48.0), (cx, cy + 48.0)) if it["vert"] else ((cx - 56.0, cy), (cx + 56.0, cy))
-            is_sec = it["cid"].upper() in coupled_secondaries
-            is_pri = it["cid"].upper() in coupled_primaries
             c = add_two_pin(
                 sch,
                 it["kind"],
@@ -4728,27 +4719,34 @@ def parse_spice(netlist: str) -> Schematic:
                 cid=it["cid"],
                 label=it["cid"],
                 value=it["value"],
-                label_side=(-1 if is_pri else 1),
-                mirror=is_sec,
             )
             comp_by_u[it["cid"].upper()] = c
             nets.setdefault(it["nodes"][0], []).append((p1, it["cid"], "1"))
             if len(it["nodes"]) > 1:
                 nets.setdefault(it["nodes"][1], []).append((p2, it["cid"], "2"))
 
-    for l1_u, l2_u, kval in couplings:
-        if l1_u in comp_by_u and l2_u in comp_by_u:
-            c1, c2 = comp_by_u[l1_u], comp_by_u[l2_u]
-            mx = (c1.pins["a"][0] + c2.pins["a"][0]) / 2.0
-            y_top = min(c1.pins["a"][1], c2.pins["a"][1]) + 14.0
-            y_bot = max(c1.pins["b"][1], c2.pins["b"][1]) - 14.0
-            core_svg = Svg(10, 10)
-            core_svg.line(mx - 3.5, y_top, mx - 3.5, y_bot, sw=2.0)
-            core_svg.line(mx + 3.5, y_top, mx + 3.5, y_bot, sw=2.0)
-            core_svg.circle(c1.pins["a"][0] - 10.0, y_top + 4.0, 2.5, fill=INK, stroke=INK, sw=1)
-            core_svg.circle(c2.pins["a"][0] + 10.0, y_top + 4.0, 2.5, fill=INK, stroke=INK, sw=1)
-            sch.extra_svg.extend(core_svg.body)
-            sch.add_label((mx, y_top - 14.0), f"k = {kval}", size=10.5, fill="#1e3a8a", pinned=True)
+    magnetic = Svg(10, 10)
+    for primary, group in groups.items():
+        anchors = {name: comp_by_u[name].pins["a"] for name in group}
+        for x, y in anchors.values():
+            magnetic.circle(x - 10.0, y + 20.0, 2.5, fill=INK, stroke=INK, sw=1)
+        links = [(pair, value) for pair, value in couplings.items() if member_to_primary[pair[0]] == primary]
+        for (one, other), kval in links:
+            (x1, y), (x2, _) = sorted((anchors[one], anchors[other]))
+            # Span only the two coils whose mutual coefficient is specified.
+            span = (x2 - x1) / 120.0
+            track_y = y - 16.0 - 20.0 * span
+            magnetic.path(f"M {x1 + 8} {y + 6} V {track_y} H {x2 - 8} V {y + 6}",
+                          stroke="#1e3a8a", dash="4 3", sw=1.2)
+            sch.add_label(((x1 + x2) / 2.0, track_y - 4.0), f"k = {kval}",
+                          size=10.5, fill="#1e3a8a", pinned=True)
+    sch.extra_svg.extend(magnetic.body)
+    for _, dependent, control in current_controls:
+        c = comp_by_u[dependent]
+        x, y = pos[c.cid]
+        sense = comp_by_u[control]
+        sch.add_label((x, c.bbox[3] + 30.0), f"I({sense.cid}) → {c.cid}",
+                      size=10.5, fill="#1e3a8a", pinned=True)
 
     segs: List[Tuple[Pt, Pt, str]] = []
     net_ids = {name: idx for idx, name in enumerate(sorted(nets))}
@@ -5988,7 +5986,7 @@ _CIRCUIT_TAG_ALIASES = {
     "blockdiag": "blockdiag", "blockdiagram": "blockdiag", "block": "blockdiag",
     "sequential": "blockdiag", "control": "blockdiag",
     "svg": "svg", "pid": "svg", "physical": "svg",
-    "spice": "spice", "netlist": "spice", "cir": "spice",
+    "spice": "spice", "netlist": "spice", "cir": "spice", "spice-sim": "spice-sim",
     "schemdraw": "schemdraw",
     "logic": "logic", "gates": "logic", "digital": "logic",
     "ladder": "ladder", "industrial": "ladder", "nema": "ladder",
@@ -6019,6 +6017,8 @@ def classify_circuit(code: str, tag: str = "") -> str:
         return "svg"
     if s.startswith("{"):
         spec = _loads_tolerant_json(s)
+        if "netlist" in spec:
+            return "spice"
         if "items" in spec:
             return "composite"
         if {"vectors", "panels"}.intersection(spec):
@@ -6087,6 +6087,14 @@ def render_circuit(
                 render_schematic(sch, dpi), kind, sch.notes.copy(),
                 {"comps": len(sch.comps), "blocks": len(sch.blocks), "wires": len(sch.wires)},
             )
+        if kind == "spice-sim":
+            from circuit_waveforms import Waveform, waveform_svg
+
+            result = simulate_spice(code)
+            waves = [Waveform(name, result.time, values, result.units[name])
+                     for name, values in result.signals.items()]
+            return RenderResult(svg_to_png(waveform_svg(waves, "تحلیل گذرای SPICE", "s"), dpi), kind,
+                                meta={"simulation": result})
         if kind == "phasor":
             src = build_phasor_svg(code, 760 if width is None else width, 380 if height is None else height)
             return RenderResult(svg_to_png(src, dpi), kind)
@@ -6204,6 +6212,12 @@ class CircuitEngine:
     @staticmethod
     def render_blockdiag(code: str, dpi: int = 150) -> bytes:
         return render_schematic(parse_blockdiag(code), dpi=dpi)
+
+    @staticmethod
+    def has_spice_simulator() -> bool:
+        return bool(shutil.which("ngspice") or shutil.which("ngspice_con"))
+
+    simulate_spice = staticmethod(simulate_spice)
 
     @staticmethod
     def render_spice_netlist(netlist: str, dpi: int = 150) -> bytes:

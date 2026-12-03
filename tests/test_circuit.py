@@ -160,12 +160,12 @@ class SpiceTests(unittest.TestCase):
                             for w in diagram.wires))
         self.assertEqual(parts["D1"].kind, "ZENER")
 
-    def test_subcircuits_do_not_pollute_the_top_level(self):
+    def test_subcircuits_are_expanded_only_when_instantiated(self):
         diagram = circuit.parse_spice(
             ".subckt amp a b\nRsub a b 10k\n.ends\nRmain 1 0 1k\nX1 1 0 amp"
         )
-        self.assertEqual([p.cid for p in diagram.comps], ["Rmain"])
-        self.assertEqual(len(diagram.notes), 2)
+        self.assertEqual([p.cid for p in diagram.comps], ["Rmain", "X1.Rsub"])
+        self.assertEqual(diagram.notes, [])
 
     def test_incomplete_parts_and_invalid_couplings_are_reported(self):
         for code in ("R1 a 0", "R1 a 0 1k\nr1 a 0 2k", "L1 a 0 1m\nK1 L1 missing 0.9",
@@ -173,12 +173,13 @@ class SpiceTests(unittest.TestCase):
             with self.subTest(code=code), self.assertRaises(circuit.CircuitError):
                 circuit.parse_spice(code)
 
-    def test_coupling_with_more_than_two_coils_is_reported(self):
+    def test_coupling_with_more_than_two_coils_draws_each_coefficient(self):
         diagram = circuit.parse_spice(
             "L1 a 0 1m\nL2 b 0 2m\nL3 c 0 3m\nK1 L1 L2 0.9\nK2 L2 L3 0.9"
         )
         self.assertEqual(len(diagram.comps), 3)
-        self.assertIn("5", diagram.notes[0])
+        self.assertEqual([l.text for l in diagram.labels if l.text.startswith("k =")], ["k = 0.9", "k = 0.9"])
+        self.assertEqual(diagram.notes, [])
 
 
 class DiagramTests(unittest.TestCase):

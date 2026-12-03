@@ -227,7 +227,7 @@ _FIG_REF_RE = re.compile(
 
 _MATH_FENCE_TAGS = frozenset({"math", "latex", "equation", "tex"})
 _CIRCUIT_FENCE_TAGS = CIRCUIT_FENCE_TAGS or frozenset({
-    "circuit", "circuitikz", "spice", "netlist", "cir", "schemdraw",
+    "circuit", "circuitikz", "spice", "spice-sim", "netlist", "cir", "schemdraw",
     "logic", "gates", "digital",
     "ladder", "industrial", "nema",
     "phasor",
@@ -2087,6 +2087,7 @@ def get_capabilities() -> dict:
             "math": {"supported": _HAS_MATH_ENGINE},
             "circuit": {"supported": circuit},
             "spice": {"supported": circuit},
+            "spice-sim": {"supported": circuit and CircuitEngine.has_spice_simulator()},
             "logic": {"supported": circuit},
             "ladder": {"supported": circuit},
             "phasor": {"supported": circuit},
