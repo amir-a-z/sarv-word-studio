@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""
+r"""
 ============================================================================
 موتور رندر نمودار — Chart Rendering Engine  (engine_plots_3d.py)
 نسخه 3.0.0 — بازسازی کامل، یکپارچه و دیباگ‌شده (هسته v2 + ارتقاهای v3)
@@ -130,7 +130,7 @@ def xesc(text: Any) -> str:
 
 
 def _strip_tex_line_comments(code: str) -> str:
-    """حذف توضیحات % در LaTeX (با احترام به \% escape شده)."""
+    r"""حذف توضیحات % در LaTeX (با احترام به \% escape شده)."""
     out: List[str] = []
     for ln in str(code).splitlines():
         bs, cut = 0, len(ln)
