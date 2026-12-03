@@ -62,6 +62,8 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from circuit_routing import crosses_rect
+
 __version__ = "3.0.0"
 __all__ = [
     "Diagram3DEngine", "PlotAnd3DEngine", "safe_eval", "SAFE_FUNCTIONS",
@@ -178,7 +180,7 @@ def _visible_text_len(s: Any) -> int:
     return max(1, len(t))
 
 
-def format_svg_math_tspan(s: Any, size: float = 11.0) -> str:
+def format_svg_math_tspan(s: Any, size: float = 11.0, *, shape_rtl: bool = True) -> str:
     """رندر ریاضی سبک: توان/زیرنویس با tspan (dy عددی، سازگار با MuPDF/Cairo).
 
     پشتیبانی: ^{...}، ^c، _{...}، _c، نمادهای یونیکد _math_plain، متن فارسی.
@@ -229,14 +231,14 @@ def format_svg_math_tspan(s: Any, size: float = 11.0) -> str:
     for text, dy, fs in segs:
         if not text and abs(dy) < 1e-9:
             continue
-        esc = xesc(shape_text(text))
+        esc = xesc(shape_text(text) if shape_rtl else text)
         attrs = ""
         if abs(dy) > 1e-9:
             attrs += f' dy="{dy:.1f}"'
         if abs(fs - size) > 1e-9:
             attrs += f' font-size="{fs:.1f}"'
         out.append(f"<tspan{attrs}>{esc}</tspan>" if attrs else esc)
-    return "".join(out) or xesc(shape_text(s))
+    return "".join(out) or xesc(shape_text(s) if shape_rtl else s)
 
 
 # ----------------------------------------------------------------------------
@@ -945,11 +947,14 @@ class SVG:
         height: float,
         bg: str = "#ffffff",
         font: str = "Tahoma, 'Segoe UI', Arial, sans-serif",
+        *,
+        shape_rtl: bool = True,
     ):
         self.w = float(width)
         self.h = float(height)
         self.bg = bg
         self.font = font
+        self.shape_rtl = shape_rtl
         self.body: List[str] = []
         self.defs: List[str] = []
 
@@ -1023,7 +1028,10 @@ class SVG:
     def text(self, x, y, s, size=11.0, fill="#334155", anchor="start",
              weight="normal", rotate=None, family=None, op=1.0, mono=False,
              halo: float = 0.0, math_fmt: bool = False):
-        txt = format_svg_math_tspan(s, size) if math_fmt else xesc(shape_text(s))
+        if math_fmt:
+            txt = format_svg_math_tspan(s, size, shape_rtl=self.shape_rtl)
+        else:
+            txt = xesc(shape_text(s) if self.shape_rtl else s)
         fam = "Consolas, monospace" if mono else (family or self.font)
         tr = f' transform="rotate({rotate:.1f} {x:.2f} {y:.2f})"' if rotate else ""
         o = f' opacity="{op:.3f}"' if op != 1.0 else ""
@@ -3109,12 +3117,6 @@ def parse_flowchart(code: str, is_fsm: bool = False) -> Tuple[List[FNode], List[
             edges.append(FEdge(m_sl.group(1), m_sl.group(2), m_sl.group(3).strip()))
             continue
 
-        for m in _MERMAID_NODE_RE.finditer(line):
-            nd = ensure(m.group("id"))
-            lab, shape = _node_shape_label(m)
-            if lab is not None:
-                nd.label, nd.shape = lab, shape
-
         parts = _MERMAID_EDGE_RE.split(line)
         if len(parts) >= 3:
             i = 0
@@ -3158,6 +3160,13 @@ def parse_flowchart(code: str, is_fsm: bool = False) -> Tuple[List[FNode], List[
                 ensure(m_f.group(1))
                 ensure(m_f.group(2))
                 edges.append(FEdge(m_f.group(1), m_f.group(2), (m_f.group(3) or "").strip()))
+
+        else:
+            for m in _MERMAID_NODE_RE.finditer(line):
+                nd = ensure(m.group("id"))
+                lab, shape = _node_shape_label(m)
+                if lab is not None:
+                    nd.label, nd.shape = lab, shape
 
     if not nodes:
         raise RenderError("هیچ گره یا حالتی در فلوچارت/FSM یافت نشد")
@@ -3286,7 +3295,8 @@ def build_flowchart_svg(code: str, is_fsm: bool = False) -> SVG:
                 pos2d[n] = (x + w / 2.0, ys_off[k] + row_h[k] / 2.0)
                 x += w + row_gap * 1.4
 
-    svg = SVG(max(W, 340), max(H, 230))
+    svg = SVG(max(W, 340), max(H, 230), shape_rtl=False)
+    edge_labels: List[Tuple[float, float, str]] = []
 
     def boundary(nd: FNode, cx: float, cy: float, dx: float, dy: float) -> Tuple[float, float]:
         w, h = sizes[nd.nid]
@@ -3308,6 +3318,12 @@ def build_flowchart_svg(code: str, is_fsm: bool = False) -> SVG:
     for e in edges:
         grouped_edges.setdefault((e.u, e.v), []).append(e)
     edge_pairs = set(grouped_edges.keys())
+    boxes = {
+        n: (x - sizes[n][0] / 2, y - sizes[n][1] / 2, x + sizes[n][0] / 2, y + sizes[n][1] / 2)
+        for n, (x, y) in pos2d.items()
+    }
+    upper_lane = min(box[1] for box in boxes.values()) - 25.0
+    lower_lane = max(box[3] for box in boxes.values()) + 25.0
 
     for (u, v), elist in grouped_edges.items():
         if u not in pos2d or v not in pos2d:
@@ -3327,7 +3343,7 @@ def build_flowchart_svg(code: str, is_fsm: bool = False) -> SVG:
             )
             svg.arrow_head(x1 + 12.0, top_y, math.radians(68), "#475569", 9.0)
             if merged_lbl:
-                svg.text_bg(x1, top_y - 42.0, merged_lbl, size=10.5)
+                edge_labels.append((x1, top_y - 42.0, merged_lbl))
             continue
 
         dx, dy = x2 - x1, y2 - y1
@@ -3354,12 +3370,37 @@ def build_flowchart_svg(code: str, is_fsm: bool = False) -> SVG:
             if merged_lbl:
                 bx = 0.25 * sx1 + 0.5 * cxp + 0.25 * sx2
                 by = 0.25 * sy1 + 0.5 * cyp + 0.25 * sy2
-                svg.text_bg(bx, by + 3.0, merged_lbl, size=10.5)
+                edge_labels.append((bx, by + (15.0 if has_opposite else 3.0), merged_lbl))
             continue
 
-        sx1, sy1 = boundary(nmap[u], x1, y1, dx, dy)
-        sx2, sy2 = boundary(nmap[v], x2, y2, -dx, -dy)
+        # Leads that skip columns can approach their destination from a free outside edge.
+        if not is_fsm and direction == "LR" and layer[v] - layer[u] > 1:
+            sides = (1, -1) if (y1 + y2) / 2 >= H / 2 else (-1, 1)
+            obstacles = [box for n, box in boxes.items() if n not in (u, v)]
+            for side in sides:
+                lane = lower_lane if side > 0 else upper_lane
+                p = boundary(nmap[u], x1, y1, 0, side)
+                q = boundary(nmap[v], x2, y2, 0, side)
+                points = [p, (p[0], lane), (q[0], lane), q]
+                if not any(crosses_rect(a, b, rect) for a, b in zip(points, points[1:]) for rect in obstacles):
+                    break
+            else:
+                points = []
+            if points:
+                svg.path("M " + " L ".join(f"{x:.1f} {y:.1f}" for x, y in points),
+                         stroke="#475569", sw=1.8, dash="5,4" if is_dashed else None)
+                svg.arrow_head(*q, -side * math.pi / 2, "#475569", 9.5)
+                if merged_lbl:
+                    edge_labels.append(((p[0] + q[0]) / 2.0, lane + side * 13.0, merged_lbl))
+                if side > 0 and lower_lane + 12 < H - 18:
+                    lower_lane += 12
+                elif side < 0 and upper_lane - 12 > 18:
+                    upper_lane -= 12
+                continue
+
         if not is_fsm and direction == "LR" and abs(dy) > 1:
+            sx1, sy1 = boundary(nmap[u], x1, y1, dx, 0)
+            sx2, sy2 = boundary(nmap[v], x2, y2, -dx, 0)
             midx = (sx1 + sx2) / 2.0
             svg.path(
                 f"M {sx1:.1f} {sy1:.1f} L {midx:.1f} {sy1:.1f} "
@@ -3369,6 +3410,8 @@ def build_flowchart_svg(code: str, is_fsm: bool = False) -> SVG:
             ang = 0.0 if sx2 > midx else math.pi
             lx, ly = (sx1 + midx) / 2.0, sy1 - 8.0
         elif not is_fsm and direction != "LR" and abs(dx) > 1:
+            sx1, sy1 = boundary(nmap[u], x1, y1, 0, dy)
+            sx2, sy2 = boundary(nmap[v], x2, y2, 0, -dy)
             midy = (sy1 + sy2) / 2.0
             svg.path(
                 f"M {sx1:.1f} {sy1:.1f} L {sx1:.1f} {midy:.1f} "
@@ -3378,13 +3421,18 @@ def build_flowchart_svg(code: str, is_fsm: bool = False) -> SVG:
             ang = math.pi / 2.0 if sy2 > midy else -math.pi / 2.0
             lx, ly = sx1 - 12.0, (sy1 + midy) / 2.0
         else:
+            sx1, sy1 = boundary(nmap[u], x1, y1, dx, dy)
+            sx2, sy2 = boundary(nmap[v], x2, y2, -dx, -dy)
             svg.line(sx1, sy1, sx2, sy2, stroke="#475569", sw=1.8,
                      dash="5,4" if is_dashed else None)
             ang = math.atan2(sy2 - sy1, sx2 - sx1)
             lx, ly = (sx1 + sx2) / 2.0, (sy1 + sy2) / 2.0 - 8.0
         svg.arrow_head(sx2, sy2, ang, "#475569", 9.5)
         if merged_lbl:
-            svg.text_bg(lx, ly, merged_lbl, size=10.5)
+            edge_labels.append((lx, ly, merged_lbl))
+
+    for x, y, label in edge_labels:
+        svg.text_bg(x, y, label, size=10.5)
 
     # --- گره‌ها ---
     for nd in nodes:
@@ -3419,8 +3467,15 @@ def build_flowchart_svg(code: str, is_fsm: bool = False) -> SVG:
     return svg
 
 
+def _render_flowchart_graphic(code: str, dpi: int, is_fsm: bool):
+    from engine_circuit import render_circuit
+
+    svg = build_flowchart_svg(code, is_fsm=is_fsm).finish()
+    return render_circuit(svg, tag="svg", dpi=dpi, strict=True)
+
+
 def render_flowchart(code: str, dpi: int = 150, is_fsm: bool = False) -> bytes:
-    return svg_to_png(build_flowchart_svg(code, is_fsm=is_fsm).finish(), dpi)
+    return _render_flowchart_graphic(code, dpi, is_fsm).png
 
 
 # ----------------------------------------------------------------------------
@@ -3765,6 +3820,7 @@ class RenderResult:
     kind: str
     warnings: List[str] = field(default_factory=list)
     meta: Dict[str, Any] = field(default_factory=dict)
+    svg: Optional[str] = None
 
     def save(self, path: str) -> str:
         with open(path, "wb") as fh:
@@ -3794,6 +3850,7 @@ def render(
 ) -> RenderResult:
     kind = classify_code(code, block_tag)
     warnings: List[str] = []
+    vector = None
     if kind == "unknown":
         if strict:
             raise RenderError("نوع کد نمودار تشخیص داده نشد")
@@ -3812,10 +3869,10 @@ def render(
         if kind == "matplotlib":
             data = run_matplotlib(code, dpi=dpi, isolated=isolated_matplotlib,
                                   allow_unsafe_python=allow_unsafe_python)
-        elif kind == "flowchart":
-            data = render_flowchart(code, dpi=dpi, is_fsm=False)
-        elif kind == "fsm":
-            data = render_flowchart(code, dpi=dpi, is_fsm=True)
+        elif kind in {"flowchart", "fsm"}:
+            graphic = _render_flowchart_graphic(code, dpi, is_fsm=kind == "fsm")
+            data, vector = graphic.png, graphic.svg
+            warnings.extend(graphic.warnings)
         elif kind == "polar":
             data = render_polar(code, width or 680, height or 640, dpi=dpi)
         elif kind == "multi":
@@ -3844,7 +3901,7 @@ def render(
             [str(exc)],
             {"kind": kind},
         )
-    return RenderResult(data, kind, warnings, {"tag": block_tag})
+    return RenderResult(data, kind, warnings, {"tag": block_tag}, svg=vector)
 
 
 # ----------------------------------------------------------------------------
