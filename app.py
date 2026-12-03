@@ -23,6 +23,7 @@ app.py — رابط کاربری «Sarv Word Studio» (نسخه ۳.۱ — باز
 
 from __future__ import annotations
 
+import argparse
 import ctypes
 import hashlib
 import html as html_lib
@@ -3641,10 +3642,18 @@ document.addEventListener("DOMContentLoaded", () => {
 """
 
 
-def main():
+def main(*, browser: bool = False) -> None:
+    headless_linux = sys.platform.startswith("linux") and not (
+        os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+    )
+    if browser or headless_linux:
+        from preview_server import main as serve_browser
+
+        serve_browser(api=ApiCore(), html=HTML_UI, host="127.0.0.1")
+        return
+
     if not _HAS_WEBVIEW:
-        print("بستهٔ pywebview نصب نیست. اجرا کنید: pip install pywebview", file=sys.stderr)
-        sys.exit(1)
+        raise SystemExit("برای اجرای دسکتاپ pywebview را نصب کنید. برای حالت مرورگر دستور python app.py --browser را اجرا کنید.")
     api = Api()
     window = webview.create_window(
         title=f"Sarv Studio — سرو (v{APP_VERSION})",
@@ -3662,8 +3671,16 @@ def main():
 
     window.events.closing += on_closing
     log.info("app started v%s (log=%s)", APP_VERSION, LOG_PATH)
-    webview.start(debug=False)
+    try:
+        webview.start(debug=False)
+    except webview.errors.WebViewException as exc:
+        raise SystemExit(
+            f"راه‌اندازی پنجرهٔ دسکتاپ ناموفق بود.\n{exc}\n"
+            "برای حالت مرورگر دستور python app.py --browser را اجرا کنید."
+        ) from None
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="اجرای سرو در دسکتاپ یا مرورگر")
+    parser.add_argument("--browser", action="store_true", help="اجرا در مرورگر")
+    main(browser=parser.parse_args().browser)

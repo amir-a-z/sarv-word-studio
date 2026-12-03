@@ -5,11 +5,48 @@ import time
 import unittest
 from types import SimpleNamespace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import ANY, MagicMock, patch
 from zipfile import ZipFile
 
 import app
 import word_engine
+
+
+class StartupChecks(unittest.TestCase):
+    def test_headless_linux_starts_browser_without_pywebview(self):
+        with (
+            patch.object(app.sys, "platform", "linux"),
+            patch.dict(os.environ, {"DISPLAY": "", "WAYLAND_DISPLAY": ""}),
+            patch.object(app, "_HAS_WEBVIEW", False),
+            patch("preview_server.main") as serve_browser,
+        ):
+            app.main()
+        serve_browser.assert_called_once_with(api=ANY, html=app.HTML_UI, host="127.0.0.1")
+        self.assertIsInstance(serve_browser.call_args.kwargs["api"], app.ApiCore)
+
+    def test_explicit_browser_mode_works_with_graphical_display(self):
+        with (
+            patch.object(app.sys, "platform", "linux"),
+            patch.dict(os.environ, {"DISPLAY": ":0", "WAYLAND_DISPLAY": ""}),
+            patch.object(app, "webview", MagicMock()) as desktop,
+            patch("preview_server.main") as serve_browser,
+        ):
+            app.main(browser=True)
+        serve_browser.assert_called_once()
+        desktop.create_window.assert_not_called()
+
+    def test_wayland_desktop_uses_pywebview_by_default(self):
+        with (
+            patch.object(app.sys, "platform", "linux"),
+            patch.dict(os.environ, {"DISPLAY": "", "WAYLAND_DISPLAY": "wayland-0"}),
+            patch.object(app, "_HAS_WEBVIEW", True),
+            patch.object(app, "webview", MagicMock()) as desktop,
+            patch("preview_server.main") as serve_browser,
+        ):
+            app.main()
+        desktop.create_window.assert_called_once()
+        desktop.start.assert_called_once_with(debug=False)
+        serve_browser.assert_not_called()
 
 
 class BackendChecks(unittest.TestCase):

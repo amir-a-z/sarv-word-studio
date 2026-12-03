@@ -7,15 +7,8 @@ from pathlib import Path
 from urllib.parse import quote, unquote
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
-
-from app import ApiCore, HTML_UI
-
 PORT = int(os.environ.get("MCW_PORT", "8765"))
 PREVIEW_OUT = HERE / "preview_out"
-PREVIEW_OUT.mkdir(exist_ok=True)
-
-API = ApiCore()
 
 SHIM = """
 <script>
@@ -92,15 +85,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = unquote(self.path.split("?")[0])
         if path in ("/", "/index.html"):
-            html = HTML_UI.replace("</body>", SHIM + "\n</body>")
-            self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
+            self._send(200, self.server.page, "text/html; charset=utf-8")
             return
         if path == "/api/capabilities":
-            self._json(API.get_capabilities())
+            self._json(self.server.api.get_capabilities())
             return
         if path.startswith("/download/"):
             name = os.path.basename(path[len("/download/"):])
-            fp = PREVIEW_OUT / name
+            fp = self.server.output_folder / name
             if fp.suffix.lower() == ".docx" and fp.is_file() and not fp.is_symlink():
                 data = fp.read_bytes()
                 self._send(200, data,
@@ -111,51 +103,69 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path.startswith("/api/poll/"):
             tid = path[len("/api/poll/"):]
-            self._json(API.poll_generation(tid))
+            self._json(self.server.api.poll_generation(tid))
             return
         if path == "/api/default_folder":
-            self._json({"path": str(PREVIEW_OUT)})
+            self._json({"path": str(self.server.output_folder)})
             return
         self._json({"error": "not found"}, 404)
 
     def do_POST(self):
         path = self.path.split("?")[0]
         body = self._read_json()
+        api = self.server.api
         if path == "/api/capabilities":
-            self._json(API.get_capabilities()); return
+            self._json(api.get_capabilities())
+            return
         if path == "/api/check_fonts":
-            self._json(API.check_fonts(body.get("names") or [])); return
+            self._json(api.check_fonts(body.get("names") or []))
+            return
         if path == "/api/preview":
-            self._json(API.render_preview(body.get("content", ""), body.get("font_fa"), body.get("force") is True))
+            self._json(api.render_preview(body.get("content", ""), body.get("font_fa"), body.get("force") is True))
             return
         if path == "/api/circuit-preview":
-            self._json(API.render_circuit_preview(body.get("content", ""), body.get("line")))
+            self._json(api.render_circuit_preview(body.get("content", ""), body.get("line")))
             return
         if path == "/api/validate":
-            self._json(API.validate_document(body.get("content", ""))); return
+            self._json(api.validate_document(body.get("content", "")))
+            return
         if path == "/api/check_target":
-            self._json(API.check_target(str(PREVIEW_OUT), body.get("filename", ""))); return
+            self._json(api.check_target(str(self.server.output_folder), body.get("filename", "")))
+            return
         if path == "/api/start_generation":
             params = dict(body)
-            params["folder"] = str(PREVIEW_OUT)
+            params["folder"] = str(self.server.output_folder)
             params.setdefault("overwrite", False)
-            self._json(API.start_generation(params)); return
+            self._json(api.start_generation(params))
+            return
         if path == "/api/open_file":
             p = body.get("filepath", "")
             name = os.path.basename(str(p))
-            self._json({"success": True, "download": "/download/" + name}); return
+            self._json({"success": True, "download": "/download/" + name})
+            return
         self._json({"error": "not found"}, 404)
 
 
-def main():
-    srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
-    srv.daemon_threads = True
-    print(f"Math & Circuit Word Studio — preview server on http://127.0.0.1:{PORT}")
-    print(f"output folder: {PREVIEW_OUT}")
-    try:
-        srv.serve_forever()
-    except KeyboardInterrupt:
-        pass
+def main(*, api=None, html=None, host="0.0.0.0"):
+    if api is None or html is None:
+        from app import ApiCore, HTML_UI
+
+        if api is None:
+            api = ApiCore()
+        if html is None:
+            html = HTML_UI
+
+    PREVIEW_OUT.mkdir(exist_ok=True)
+    with ThreadingHTTPServer((host, PORT), Handler) as server:
+        server.api = api
+        server.page = html.replace("</body>", SHIM + "\n</body>").encode("utf-8")
+        server.output_folder = PREVIEW_OUT
+        print(f"Sarv Word Studio — http://127.0.0.1:{server.server_port}", flush=True)
+        print(f"output folder: {server.output_folder}", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
 
 
 if __name__ == "__main__":
