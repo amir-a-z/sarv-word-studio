@@ -66,7 +66,11 @@ def waveform_svg(waves: Sequence[Waveform], title: str, time_unit: str, *, digit
                     svg.line(x, y_last, x, y_level, stroke=color, sw=1.5)
                 svg.line(x, y_level, end_x, y_level, stroke=color, sw=2,
                          dash="4 3" if level in {"X", "Z"} else None)
-                if level in {"X", "Z"} and end_x - x > 14:
+                if len(level) > 1:
+                    svg.line(x, y_level + 8, end_x, y_level + 8, stroke=color, sw=1.3)
+                    if end_x - x > 6 * len(level) + 10:
+                        svg.text((x + end_x) / 2, y_level - 4, level, size=9, fill=color)
+                elif level in {"X", "Z"} and end_x - x > 14:
                     svg.text((x + end_x) / 2, y_level - 4, level, size=9, fill=color)
                 last_x, y_last = x, y_level
         else:

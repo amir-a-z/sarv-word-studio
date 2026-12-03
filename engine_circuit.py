@@ -40,6 +40,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Un
 from xml.etree import ElementTree as ET
 
 from circuit_errors import CircuitError, RasterizationError, SecurityError
+from circuit_routing import crosses_rect, inside, orthogonal_route
 from circuit_spice import expand_spice, load_spice, node_key, simulate_spice, spice_number, spice_tokens
 
 __version__ = "4.0.0"
@@ -3663,7 +3664,12 @@ def _route_block_connection(
     ]
     full_paths = [([p1, a, *mid, b, p2], label, anchor) for mid, label, anchor in paths]
     valid = [item for item in full_paths if not _crosses_block(item[0], blocks)]
-    return min(valid, key=lambda item: sum(math.dist(x, y) for x, y in zip(item[0], item[0][1:]))) if valid else full_paths[0]
+    if not valid:
+        detour = orthogonal_route(a, b, [box.bbox for box in blocks])
+        if detour:
+            return [p1, *detour, p2], (mx, my - 10), "middle"
+        return full_paths[0]
+    return min(valid, key=lambda item: sum(math.dist(x, y) for x, y in zip(item[0], item[0][1:])))
 
 
 def parse_blockdiag(code: str) -> Schematic:
@@ -4027,6 +4033,10 @@ def _route_logic_wire(
       - یال‌های پرشی (چندستونه): در صورت برخورد با گیت‌های ستون میانی، از کانال آزاد
         بین ردیف‌ها یا بالای مدار عبور می‌کنند.
     """
+    def around_bodies(fallback: List[Pt]) -> List[Pt]:
+        obstacles = [box for i, box in enumerate(bboxes) if i not in ignore_ids]
+        return orthogonal_route(sp, ep, obstacles, clearance=7.0) or fallback
+
     if is_feedback or sp[0] >= ep[0] - 8.0:
         lead = (fb_idx % 5) * 11.0
         use_top = (sp[1] + ep[1]) / 2.0 < (global_y0 + global_y1) / 2.0 - 15.0
@@ -4042,7 +4052,7 @@ def _route_logic_wire(
                     first = path
                 if not any(_seg_hits_any_bbox(a, b, bboxes, ignore_ids) for a, b in zip(path, path[1:]) if a != b):
                     return path
-        return first or [sp, ep]
+        return around_bodies(first or [sp, ep])
 
     if abs(sp[1] - ep[1]) < 1.5 and not _seg_hits_any_bbox(sp, ep, bboxes, ignore_ids):
         return [sp, ep]
@@ -4069,23 +4079,120 @@ def _route_logic_wire(
             return path
 
     yc_safe = global_y0 - 32.0 - (track_idx % 6) * 14.0
-    return [sp, (out_x, sp[1]), (out_x, yc_safe), (in_x, yc_safe), (in_x, ep[1]), ep]
+    return around_bodies([sp, (out_x, sp[1]), (out_x, yc_safe), (in_x, yc_safe), (in_x, ep[1]), ep])
 
 
-def parse_logic(text: str) -> Schematic:
-    """
-    پارسر ارتقایافتهٔ مدارهای منطقی (نسخه 4.0):
-      - پشتیبانی کامل از حلقه‌های بازخورد (SR Latch، شمارنده‌های بازخوردی، مدارهای ترتیبی)
-      - پشتیبانی از باس‌های چندبیتی (`A/8`، `DATA[7:0]`)
-      - پشتیبانی از آرگومان‌های نام‌دار (`DFF(D=X, CLK=CLK, RST_N=1)`) و موقعیتی
-      - مسیریابی عمودبرهم بدون عبور از روی بدنهٔ گیت‌های میانی
-    """
-    sch = Schematic()
+_LOGIC_CONSTANTS = {"0", "1", "GND", "VCC", "VDD", "HIGH", "LOW"}
+_LOGIC_BIT = re.compile(r"^(.+)\[(\d+)\]$")
+
+
+def _logic_token(token: str) -> Tuple[str, Any]:
+    if token.upper() in _LOGIC_CONSTANTS or re.fullmatch(r"0b[01xz]+", token, re.I):
+        return "const", token
+    if "." in token:
+        component, pin = token.split(".", 1)
+        return "pin", (component, pin)
+    return "sig", token
+
+
+@dataclass
+class _LogicNetlist:
+    title: str
+    inputs: List[str]
+    outputs: List[str]
+    buses: Dict[str, Tuple[int, ...]]
+    statements: List[Dict[str, Any]]
+    drivers: Dict[str, int]
+    components: Dict[str, int]
+
+    def source(self, token: str) -> Tuple[Optional[int], str]:
+        kind, value = _logic_token(token)
+        if token in self.drivers:
+            index = self.drivers[token]
+            rec = self.statements[index]
+            return index, rec["output_pins"][rec["outs"].index(token)]
+        if kind == "const" or token in self.inputs:
+            return None, token
+        if kind == "pin":
+            component, pin = value
+            if component not in self.components:
+                raise CircuitError(f"بلوک تعریف‌نشده در DSL منطقی: «{component}»")
+            index = self.components[component]
+            actual = next((p for p in self.statements[index]["output_pins"] if p.casefold() == pin.casefold()), None)
+            if actual is None:
+                raise CircuitError(f"پین خروجی «{pin}» در «{component}» وجود ندارد")
+            return index, actual
+        raise CircuitError(f"سیگنال تعریف‌نشده در DSL منطقی: «{token}»")
+
+
+def _logic_ports(rec: Dict[str, Any]) -> None:
+    fn, bindings = rec["fname"], rec["bindings"]
+    if fn in GATE_SHAPES:
+        if not bindings:
+            raise CircuitError(f"گیت {fn} حداقل به یک ورودی نیاز دارد")
+        count = 1 if fn in {"NOT", "BUF", "TRI", "SCHMITT"} else len(bindings)
+        lhs = [f"in{i + 1}" for i in range(count)]
+        if fn == "TRI":
+            lhs.append("EN")
+        rhs = ["out"]
+    elif fn in IC_DEFS:
+        _, left, right, top, bottom = IC_DEFS[fn]
+        lhs = left + top + ([] if fn == "COUNTER" else bottom)
+        rhs = right + (bottom if fn == "COUNTER" else [])
+    else:
+        reserved = {b[0].upper() for b in bindings if b[0]}
+        unnamed = (f"I{i}" for i in range(1, len(bindings) + len(reserved) + 1) if f"I{i}" not in reserved)
+        lhs = [b[0] or next(unnamed) for b in bindings] or ["IN"]
+        rhs = list(rec["outs"])
+    named_pins = {name.casefold(): name for name in lhs}
+    if fn in GATE_SHAPES:
+        named_pins["in"] = "in1"
+    occupied = set()
+    for pin, _, _ in bindings:
+        if pin:
+            actual = named_pins.get(pin.casefold())
+            if actual is None:
+                raise CircuitError(f"پین ورودی «{pin}» در «{rec['id']}» وجود ندارد")
+            if actual in occupied:
+                raise CircuitError(f"پین «{pin}» در «{rec['id']}» چند بار مقداردهی شده است")
+            occupied.add(actual)
+    positional = iter(pin for pin in lhs if pin not in occupied)
+    pin_args = []
+    for pin, token, _ in bindings:
+        target = named_pins[pin.casefold()] if pin else next(positional, None)
+        if target is None:
+            raise CircuitError(f"تعداد ورودی‌های «{rec['id']}» بیش از تعداد پین‌های تعریف‌شده است")
+        pin_args.append((target, token))
+    if len(rec["outs"]) > len(rhs):
+        raise CircuitError(f"تعداد خروجی‌های «{rec['id']}» بیش از تعداد پین‌های تعریف‌شده است")
+    rec.update(input_pins=lhs, output_pins=rhs, pin_args=pin_args)
+
+
+def _compile_logic(text: str, watch: Sequence[str] = ()) -> _LogicNetlist:
+    title = ""
     inputs: List[str] = []
     outputs: List[str] = []
-    bus_widths: Dict[str, str] = {}
+    buses: Dict[str, Tuple[int, ...]] = {}
     stmts: List[Dict[str, Any]] = []
     flat_counter = [0]
+
+    def bus_token(token: str) -> Tuple[str, str]:
+        base, width = _split_bus_token(token)
+        if width:
+            count = int(width)
+            if count > 64:
+                raise CircuitError(f"عرض باس «{base}» نباید بیش از ۶۴ بیت باشد")
+            match = re.search(r"\[\s*(\d+)\s*:\s*(\d+)\s*\]$", token)
+            if match:
+                msb, lsb = map(int, match.groups())
+                step = 1 if msb > lsb else -1
+                bits = tuple(range(lsb, msb + step, step))
+            else:
+                bits = tuple(range(count))
+            if base in buses and buses[base] != bits:
+                raise CircuitError(f"عرض یا ترتیب بیت‌های باس «{base}» ناسازگار است")
+            buses[base] = bits
+        return base, width
 
     for line in (text or "").splitlines():
         s = line.strip()
@@ -4096,7 +4203,7 @@ def parse_logic(text: str) -> Schematic:
             continue
         m_t = re.match(r"^title\s*[:=]\s*(.+)$", s, re.I)
         if m_t:
-            sch.title = m_t.group(1).strip()
+            title = m_t.group(1).strip()
             continue
 
         at = None
@@ -4111,11 +4218,9 @@ def parse_logic(text: str) -> Schematic:
                 tok = raw_tok.strip()
                 if not tok:
                     continue
-                base, bw = _split_bus_token(tok)
+                base, _ = bus_token(tok)
                 if base not in inputs:
                     inputs.append(base)
-                if bw:
-                    bus_widths[base] = bw
             continue
 
         m_out = re.match(r"^OUT(?:PUT)?\s+(.+)$", s, re.I)
@@ -4124,21 +4229,17 @@ def parse_logic(text: str) -> Schematic:
                 tok = raw_tok.strip()
                 if not tok:
                     continue
-                base, bw = _split_bus_token(tok)
+                base, _ = bus_token(tok)
                 if base not in outputs:
                     outputs.append(base)
-                if bw:
-                    bus_widths[base] = bw
             continue
 
         m_eq = re.match(r"^([A-Za-z_][\w'\[\]:/]*(?:\s*,\s*[A-Za-z_][\w'\[\]:/]*)*)\s*=\s*(.+)$", s)
         if m_eq:
             lhs: List[str] = []
             for raw_l in m_eq.group(1).split(","):
-                base, bw = _split_bus_token(raw_l.strip())
+                base, _ = bus_token(raw_l.strip())
                 lhs.append(base)
-                if bw:
-                    bus_widths[base] = bw
             hidden: List[Dict[str, Any]] = []
             rhs = _flatten_logic_rhs(m_eq.group(2).strip(), hidden, flat_counter)
             stmts.extend(hidden)
@@ -4158,18 +4259,8 @@ def parse_logic(text: str) -> Schematic:
             if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_'~/-]*", k_part.strip()):
                 pin_ov = k_part.strip()
                 s = v_part.strip()
-        base, bw = _split_bus_token(s)
-        if bw and base not in bus_widths:
-            bus_widths[base] = bw
+        base, bw = bus_token(s)
         return pin_ov, base, bw
-
-    def tok_kind(t: str) -> Tuple[str, Any]:
-        if "." in t:
-            a, b = t.split(".", 1)
-            return "pin", (a.strip(), b.strip())
-        if t.upper() in ("0", "1", "GND", "VCC", "VDD", "HIGH", "LOW"):
-            return "const", t
-        return "sig", t
 
     parsed_stmts: List[Dict[str, Any]] = []
     signal_owner: Dict[str, int] = {}
@@ -4187,7 +4278,7 @@ def parse_logic(text: str) -> Schematic:
         cid = st["lhs"][0]
         component_index[cid] = idx
         for o in st["lhs"]:
-            if o in signal_owner or o in inputs or tok_kind(o)[0] != "sig":
+            if o in signal_owner or o in inputs or _logic_token(o)[0] != "sig":
                 raise CircuitError(f"درایور تکراری یا نام رزروشده برای «{o}» در DSL منطقی")
             signal_owner[o] = idx
         parsed_stmts.append({
@@ -4198,19 +4289,51 @@ def parse_logic(text: str) -> Schematic:
             "id": cid,
         })
 
+    for name in watch:
+        base, _ = bus_token(name)
+        if base not in outputs:
+            outputs.append(base)
+
+    for rec in parsed_stmts:
+        _logic_ports(rec)
+        for signal, pin in zip(rec["outs"], rec["output_pins"]):
+            if signal in buses:
+                alternate = f"{rec['id']}.{pin.lower()}"
+                if alternate in buses and buses[alternate] != buses[signal]:
+                    raise CircuitError(f"عرض باس «{signal}» با «{alternate}» سازگار نیست")
+                buses[alternate] = buses[signal]
+
+    def add_bit_tap(token: str) -> None:
+        match = _LOGIC_BIT.fullmatch(token)
+        if not match or token in signal_owner or token in inputs:
+            return
+        base, index = match[1], int(match[2])
+        canonical = base
+        if "." in base:
+            component, pin = base.split(".", 1)
+            canonical = component + "." + pin.lower()
+        if canonical not in buses or index not in buses[canonical]:
+            raise CircuitError(f"بیت «{token}» در باس تعریف نشده است")
+        rec = {"fname": "BIT", "bindings": [("", base, "")], "outs": [token], "at": None,
+               "id": token, "bit": index, "position": buses[canonical].index(index)}
+        signal_owner[token] = len(parsed_stmts)
+        _logic_ports(rec)
+        parsed_stmts.append(rec)
+
+    referenced = [*outputs, *(token for rec in parsed_stmts for _, token in rec["pin_args"])]
+    for token in referenced:
+        add_bit_tap(token)
+    return _LogicNetlist(title, inputs, outputs, buses, parsed_stmts, signal_owner, component_index)
+
+
+def parse_logic(text: str) -> Schematic:
+    program = _compile_logic(text)
+    sch = Schematic(title=program.title)
+    inputs, outputs, parsed_stmts = program.inputs, program.outputs, program.statements
+    bus_widths = {name: str(len(bits)) for name, bits in program.buses.items()}
+
     def driver_index(token: str) -> Optional[int]:
-        kind, value = tok_kind(token)
-        if kind == "const":
-            return None
-        if kind == "pin":
-            if value[0] not in component_index:
-                raise CircuitError(f"بلوک تعریف‌نشده در DSL منطقی: «{value[0]}»")
-            return component_index[value[0]]
-        if value in inputs:
-            return None
-        if value not in signal_owner:
-            raise CircuitError(f"سیگنال تعریف‌نشده در DSL منطقی: «{token}»")
-        return signal_owner[value]
+        return program.source(token)[0]
 
     for token in outputs:
         driver_index(token)
@@ -4256,14 +4379,28 @@ def parse_logic(text: str) -> Schematic:
         cols.setdefault(rec["rank"], []).append(rec)
 
     X_STEP, Y_STEP = 235.0, 138.0
-    for r in sorted(cols):
-        lst = cols[r]
-        for i, rec in enumerate(lst):
-            rec["pos"] = (
-                (rec["at"][0] * X_STEP, -rec["at"][1] * Y_STEP)
-                if rec["at"]
-                else (r * X_STEP, (i - (len(lst) - 1) / 2.0) * Y_STEP)
-            )
+    column_pitch = max(X_STEP, max((len(rec["id"]) * 5 + 110 for rec in order), default=X_STEP))
+    occupied: list[Tuple[float, float, float, float]] = []
+    for rec in order:
+        pin_count = max(len(rec["input_pins"]), len(rec["output_pins"]))
+        rec["half_height"] = max(46, pin_count * 8 + 14)
+        if rec["at"]:
+            x, y = rec["at"]
+            rec["pos"] = x * X_STEP, -y * Y_STEP
+            h = rec["half_height"]
+            occupied.append((rec["pos"][0] - 82, rec["pos"][1] - h, rec["pos"][0] + 82, rec["pos"][1] + h))
+    for rank in sorted(cols):
+        auto = [rec for rec in cols[rank] if rec["at"] is None]
+        step = max([Y_STEP, *(2 * rec["half_height"] + 34 for rec in auto)])
+        x = rank * column_pitch
+        for i, rec in enumerate(auto):
+            h = rec["half_height"]
+            y = (i - (len(auto) - 1) / 2.0) * step
+            for ax0, ay0, ax1, ay1 in sorted(occupied, key=lambda b: b[1]):
+                if ax0 < x + 82 and ax1 > x - 82 and ay0 < y + h and ay1 > y - h:
+                    y = ay1 + h + 26
+            rec["pos"] = x, y
+            occupied.append((x - 82, y - h, x + 82, y + h))
 
     sig_pt: Dict[str, Pt] = {}
     sig_owner_idx: Dict[str, int] = {}
@@ -4272,62 +4409,23 @@ def parse_logic(text: str) -> Schematic:
 
     for rec_idx, rec in enumerate(order):
         fn = rec["fname"]
-        bindings = rec["bindings"]
-        nin = len(bindings)
         if fn in GATE_SHAPES:
-            if not nin:
-                raise CircuitError(f"گیت {fn} حداقل به یک ورودی نیاز دارد")
-            c = add_multi(sch, fn, rec["pos"], cid=rec["id"], nin=nin)
-            left_pins = [p for p in c.pins if p.startswith("in") and p != "in"]
-            if fn == "TRI":
-                left_pins.append("EN")
-            right_pins = ["out"]
+            c = add_multi(sch, fn, rec["pos"], cid=rec["id"], nin=len(rec["bindings"]))
         elif fn in IC_DEFS:
             c = add_multi(sch, fn, rec["pos"], cid=rec["id"])
-            _, left, right, top, bottom = IC_DEFS[fn]
-            left_pins = left + top + ([] if fn == "COUNTER" else bottom)
-            right_pins = right + (bottom if fn == "COUNTER" else [])
         else:
-            named = {b[0].upper() for b in bindings if b[0]}
-            unnamed = iter(f"I{i}" for i in range(1, len(bindings) + len(named) + 1) if f"I{i}" not in named)
-            p_left = [b[0] or next(unnamed) for b in bindings] or ["IN"]
-            p_right = list(rec["outs"])
-            c = add_multi(sch, "IC", rec["pos"], cid=rec["id"], title=fn, pins_left=p_left, pins_right=p_right)
-            left_pins = p_left
-            right_pins = p_right
+            title = f"BIT {rec['bit']}" if "bit" in rec else fn
+            c = add_multi(sch, "IC", rec["pos"], cid=rec["id"], title=title,
+                          pins_left=rec["input_pins"], pins_right=rec["output_pins"])
 
         rec["comp"] = c
-        rec["out_pins"] = {name.casefold(): c.pins[name] for name in right_pins}
+        rec["out_pins"] = {name.casefold(): c.pins[name] for name in rec["output_pins"]}
         rec["comp_idx"] = rec_idx
         comp_bboxes.append(c.bbox)
-
-        # Reserve named pins before assigning remaining inputs positionally.
-        named_pins = {name.casefold(): name for name in left_pins}
-        if fn in GATE_SHAPES:
-            named_pins["in"] = "in1"
-        reserved: Set[str] = set()
-        for pin, _, _ in bindings:
-            if not pin:
-                continue
-            actual = named_pins.get(pin.casefold())
-            if actual is None:
-                raise CircuitError(f"پین ورودی «{pin}» در «{rec['id']}» وجود ندارد")
-            if actual in reserved:
-                raise CircuitError(f"پین «{pin}» در «{rec['id']}» چند بار مقداردهی شده است")
-            reserved.add(actual)
-        positional = iter(pin for pin in left_pins if pin not in reserved)
-        rec["pin_args"] = []
-        for pin, token, _ in bindings:
-            target_pin = named_pins[pin.casefold()] if pin else next(positional, None)
-            if target_pin is None:
-                raise CircuitError(f"تعداد ورودی‌های «{rec['id']}» بیش از تعداد پین‌های تعریف‌شده است")
-            rec["pin_args"].append((target_pin, token))
+        for target_pin, token in rec["pin_args"]:
             if token in input_targets:
                 input_targets[token].append((c.pins[target_pin], rec_idx))
-
-        if len(rec["outs"]) > len(right_pins):
-            raise CircuitError(f"تعداد خروجی‌های «{rec['id']}» بیش از تعداد پین‌های تعریف‌شده است")
-        for signal, pin in zip(rec["outs"], right_pins):
+        for signal, pin in zip(rec["outs"], rec["output_pins"]):
             sig_pt[signal] = c.pins[pin]
             sig_owner_idx[signal] = rec_idx
 
@@ -4342,12 +4440,10 @@ def parse_logic(text: str) -> Schematic:
     all_y1 = max((b[3] for b in comp_bboxes), default=60.0)
 
     def src_info(tok: str) -> Tuple[Optional[Pt], Optional[int], int]:
-        k, v = tok_kind(tok)
-        if k == "sig":
-            if v in sig_pt:
-                owner = sig_owner_idx[v]
-                return sig_pt[v], owner, order[owner]["rank"]
-            return None, None, 0
+        k, v = _logic_token(tok)
+        if tok in sig_pt:
+            owner = sig_owner_idx[tok]
+            return sig_pt[tok], owner, order[owner]["rank"]
         if k == "pin":
             rec = placed.get(v[0])
             if rec and "comp" in rec:
@@ -4371,7 +4467,7 @@ def parse_logic(text: str) -> Schematic:
         dst_rank = rec["rank"]
         for tp, a in rec["pin_args"]:
             ep = c.pins[tp]
-            k, v = tok_kind(a)
+            k, v = _logic_token(a)
             if k == "const":
                 sch.add_wire([(ep[0] - 20.0, ep[1]), ep], net=net_for(a))
                 sch.add_label((ep[0] - 27.0, ep[1] + 4.0), str(v), size=10.5, anchor="end", pinned=True)
@@ -4421,7 +4517,7 @@ def parse_logic(text: str) -> Schematic:
         sp, src_idx, _ = src_info(name)
         if sp is None and name in in_y:
             sp, src_idx = in_y[name], None
-        elif tok_kind(name)[0] == "const":
+        elif _logic_token(name)[0] == "const":
             sp = (p[0] - 35.0, p[1])
             sch.add_label((sp[0] - 6, sp[1] + 4), name, size=10.5, anchor="end", pinned=True)
         if sp is not None:
@@ -4642,33 +4738,29 @@ def parse_spice(netlist: str, *, model_files: Optional[Dict[str, str]] = None) -
         for nd in set(it["nodes"]):
             nets_of.setdefault(nd, []).append(idx)
 
-    src_net = next((it["nodes"][0] for it in items if it["letter"] in ("V", "I")), items[0]["nodes"][0])
-    rank: Dict[str, int] = {src_net: 0}
-    frontier = [src_net]
+    anchors = [n for it in items if it["letter"] in ("V", "I") for n in it["nodes"] if n != "0"]
+    rank: Dict[str, int] = {}
     visited_parts: Set[int] = set()
-    while frontier:
-        nf = []
-        for nd in frontier:
-            for index in nets_of[nd]:
+    for seed in (*anchors, *sorted(nets_of)):
+        if seed == "0" or seed in rank:
+            continue
+        rank[seed] = max(rank.values(), default=-2) + 2
+        frontier = [seed]
+        for node in frontier:
+            for index in nets_of[node]:
                 if index in visited_parts:
                     continue
                 visited_parts.add(index)
                 for other in items[index]["nodes"]:
-                    if other not in rank:
-                        rank[other] = rank[nd] + 1
-                        nf.append(other)
-        frontier = nf
-    next_rank = max(rank.values(), default=0) + 1
-    for nd in sorted(nets_of):
-        if nd not in rank:
-            rank[nd] = next_rank
-            next_rank += 1
-
+                    if other != "0" and other not in rank:
+                        rank[other] = rank[node] + 1
+                        frontier.append(other)
     for it in items:
-        ra, rb = rank.get(it["nodes"][0], 0), rank.get(it["nodes"][-1], 0)
+        levels = [rank[nd] for nd in it["nodes"] if nd != "0"]
+        ra, rb = (min(levels), max(levels)) if levels else (0, 0)
         it["col"] = (ra + rb) / 2.0
         cid_u = it["cid"].upper()
-        it["vert"] = (ra == rb) or (cid_u in member_to_primary)
+        it["vert"] = ("0" in it["nodes"]) or (ra == rb) or (cid_u in member_to_primary)
 
     cols: Dict[float, List[Dict[str, Any]]] = {}
     for it in items:
@@ -4764,10 +4856,11 @@ def parse_spice(netlist: str, *, model_files: Optional[Dict[str, str]] = None) -
         x0, x1 = sorted((ax, bx))
         y0, y1 = sorted((ay, by))
         samples = [(ax + (bx - ax) * t, ay + (by - ay) * t) for t in (0.2, 0.4, 0.6, 0.8)]
-        for cx0, cy0, cx1, cy1 in obstacles:
-            if cx0 - 4 < x1 and x0 < cx1 + 4 and cy0 - 4 < y1 and y0 < cy1 + 4:
-                if any(cx0 - 4 < x < cx1 + 4 and cy0 - 4 < y < cy1 + 4 for x, y in samples):
-                    return True
+        for rect in obstacles:
+            if not any(inside(p, rect) for p in (a, b)) and crosses_rect(a, b, rect):
+                return True
+            if any(inside(p, rect) for p in (a, b)) and any(inside(p, rect) for p in samples):
+                return True
         for p, q, net in segs:
             if (net != node and min(p[0], q[0]) - 6 < x1 and x0 < max(p[0], q[0]) + 6
                     and min(p[1], q[1]) - 6 < y1 and y0 < max(p[1], q[1]) + 6):
@@ -4796,6 +4889,11 @@ def parse_spice(netlist: str, *, model_files: Optional[Dict[str, str]] = None) -
                 best, best_key = list(path), key
                 if not crosses and (len(path) <= 3 or length == abs(b[0] - a[0]) + abs(b[1] - a[1])):
                     break
+        if best_key is not None and best_key[0]:
+            other = [rect for rect in obstacles if not any(inside(p, rect) for p in (a, b))]
+            detour = orthogonal_route(a, b, other, clearance=0.0)
+            if detour:
+                return detour
         return best or [a, b]
 
     def _emit(path: List[Pt], node: str) -> None:
@@ -4827,7 +4925,9 @@ def parse_spice(netlist: str, *, model_files: Optional[Dict[str, str]] = None) -
         elif len(pts) > 2:
             hx = sorted(p[0] for p, _, _ in pts)[len(pts) // 2]
             hy = sorted(p[1] for p, _, _ in pts)[len(pts) // 2]
-            hub = (hx, hy)
+            ys = (hy, hy - 26, hy + 26, hy - 58, hy + 58, max_comp_y + 36)
+            hub = next((p for p in ((hx, y) for y in ys) if not any(inside(p, rect) for rect in obstacles)),
+                       (hx, max_comp_y + 36))
             for p, _, _ in pts:
                 if abs(p[0] - hub[0]) < 1.0 and abs(p[1] - hub[1]) < 1.0:
                     continue
@@ -4854,21 +4954,26 @@ def parse_spice(netlist: str, *, model_files: Optional[Dict[str, str]] = None) -
 # ----------------------------------------------------------------------------
 # ۱۶. پارسر ارتقایافتهٔ نردبان کنترل صنعتی NEMA/IEC (parse_ladder)
 # ----------------------------------------------------------------------------
-def parse_ladder(code: str) -> Schematic:
-    """
-    سینتکس نردبانی کنترل صنعتی NEMA/IEC (نسخه 4.0):
-      title: مدار فرمان راه‌انداز موتور (self-hold)
-      L1 -- PB_NC(Stop) -- PB_NO(Start) // CONTACT_NO(M1) -- COIL(M1) -- OL_HEATER(OL) -- L2 ; Main
-      L1 -- CONTACT_NO(M1) -- TD_NO(1TD) -- COIL(M2) -- L2 ; Timer Stage
-      BRANCH(Start): CONTACT_NO(M1) -- CONTACT_NC(M2)
-    """
-    sch = Schematic()
+_PLC_INSTRUCTIONS = {"TON", "TOF", "TP", "CTU", "SET", "RESET"}
+
+
+@dataclass
+class _LadderProgram:
+    title: str
+    rail_left: str
+    rail_right: str
+    rungs: List[Tuple[List[List[List[Tuple[str, str]]]], str]]
+
+
+def _compile_ladder(code: str) -> _LadderProgram:
+    title = ""
     rungs: List[Tuple[List[List[List[Tuple[str, str]]]], str]] = []
 
     alias_map: Dict[str, str] = {
         "NO": "CONTACT_NO", "NC": "CONTACT_NC", "START": "PB_NO",
         "STOP": "PB_NC", "OL": "OL_HEATER", "TD": "TD_NO",
         "M": "COIL", "CR": "COIL", "LAMP": "LAMP", "PL": "LAMP",
+        "RST": "RESET", "OTL": "SET", "OTU": "RESET",
     }
 
     rail_names = {"L1", "L2", "L3", "N", "PE", "24V", "0V"}
@@ -4889,7 +4994,7 @@ def parse_ladder(code: str) -> Schematic:
                         raise CircuitError(f"خط {line_no} ladder: نماد «{tok}» نامعتبر است")
                     key = m[1].upper()
                     name = alias_map.get(key, key)
-                    if name not in TWO_PIN:
+                    if name not in TWO_PIN and name not in _PLC_INSTRUCTIONS:
                         raise CircuitError(f"خط {line_no} ladder: نماد «{key}» پشتیبانی نمی‌شود")
                     chain.append((name, (m[2] or m[1]).strip()))
             if chain:
@@ -4904,7 +5009,7 @@ def parse_ladder(code: str) -> Schematic:
             continue
         m_t = re.match(r"^title\s*[:=]\s*(.+)$", s, re.I)
         if m_t:
-            sch.title = m_t.group(1).strip()
+            title = m_t.group(1).strip()
             continue
 
         note = ""
@@ -4957,6 +5062,13 @@ def parse_ladder(code: str) -> Schematic:
     if not rungs:
         raise CircuitError("مدار نردبانی کنترل صنعتی خالی است")
 
+    return _LadderProgram(title, rail_left or "L1", rail_right or "L2", rungs)
+
+
+def parse_ladder(code: str) -> Schematic:
+    program = _compile_ladder(code)
+    sch = Schematic(title=program.title)
+    rungs = program.rungs
     max_units = max(
         sum(max(len(ch) for ch in slot) for slot in slots)
         for slots, _ in rungs
@@ -4978,8 +5090,8 @@ def parse_ladder(code: str) -> Schematic:
 
     sch.add_wire([(x_l1, y_top), (x_l1, y_bot)], sw=2.6)
     sch.add_wire([(x_l2, y_top), (x_l2, y_bot)], sw=2.6)
-    sch.add_label((x_l1, y_top - 14.0), rail_left or "L1", size=13.5, pinned=True)
-    sch.add_label((x_l2, y_top - 14.0), rail_right or "L2", size=13.5, pinned=True)
+    sch.add_label((x_l1, y_top - 14.0), program.rail_left, size=13.5, pinned=True)
+    sch.add_label((x_l2, y_top - 14.0), program.rail_right, size=13.5, pinned=True)
 
     for r_idx, (slots, note) in enumerate(rungs):
         yr = ys[r_idx]
@@ -5000,7 +5112,17 @@ def parse_ladder(code: str) -> Schematic:
             def draw_chain(chain: List[Tuple[str, str]], y_line: float) -> None:
                 c_step = (x2 - x1) / max(len(chain), 1)
                 for ci, (kind, lbl) in enumerate(chain):
-                    add_two_pin(sch, kind, (x1 + ci * c_step, y_line), (x1 + (ci + 1) * c_step, y_line), label=lbl)
+                    start, end = x1 + ci * c_step, x1 + (ci + 1) * c_step
+                    if kind in _PLC_INSTRUCTIONS:
+                        label = f"{kind}({lbl})"
+                        width = min(c_step - 14, max(52.0, _estimate_label_size(label, 10.5)[0] + 14))
+                        mid = (start + end) / 2
+                        sch.blocks.append(BlockBox("", mid - width / 2, y_line - 13, width, 26, label,
+                                                   font_size=10.5, rx=2))
+                        sch.add_wire([(start, y_line), (mid - width / 2, y_line)])
+                        sch.add_wire([(mid + width / 2, y_line), (end, y_line)])
+                    else:
+                        add_two_pin(sch, kind, (start, y_line), (end, y_line), label=lbl)
 
             draw_chain(slot[0], yr)
             if len(slot) > 1:
@@ -5985,11 +6107,11 @@ _CIRCUIT_TAG_ALIASES = {
     "tikz-latex": "tikz-latex", "xelatex": "tikz-latex", "latex-tikz": "tikz-latex",
     "blockdiag": "blockdiag", "blockdiagram": "blockdiag", "block": "blockdiag",
     "sequential": "blockdiag", "control": "blockdiag",
-    "svg": "svg", "pid": "svg", "physical": "svg",
+    "svg": "svg", "pid": "pid", "physical": "svg", "pcb": "pcb",
     "spice": "spice", "netlist": "spice", "cir": "spice", "spice-sim": "spice-sim",
     "schemdraw": "schemdraw",
-    "logic": "logic", "gates": "logic", "digital": "logic",
-    "ladder": "ladder", "industrial": "ladder", "nema": "ladder",
+    "logic": "logic", "gates": "logic", "digital": "logic", "logic-sim": "logic-sim",
+    "ladder": "ladder", "industrial": "ladder", "nema": "ladder", "ladder-sim": "ladder-sim",
     "phasor": "phasor",
     "wiring": "wiring", "harness": "wiring",
     "composite": "composite",
@@ -6007,6 +6129,8 @@ def classify_circuit(code: str, tag: str = "") -> str:
         raise CircuitError("کد مدار و برچسب قالب باید رشتهٔ متنی باشند")
     t = tag.strip().lower()
     if t in _CIRCUIT_TAG_ALIASES:
+        if t == "pid" and re.match(r"(?s)^\s*(?:(?:<\?xml[^?]*\?>|<!--.*?-->)\s*)*<(?:\w+:)?svg(?=\s|/?>)", code):
+            return "svg"
         return _CIRCUIT_TAG_ALIASES[t]
     if t:
         raise CircuitError(f"برچسب «{t}» در موتور مدار پشتیبانی نمی‌شود")
@@ -6017,6 +6141,8 @@ def classify_circuit(code: str, tag: str = "") -> str:
         return "svg"
     if s.startswith("{"):
         spec = _loads_tolerant_json(s)
+        if "board" in spec and "nets" in spec:
+            return "pcb"
         if "netlist" in spec:
             return "spice"
         if "items" in spec:
@@ -6034,6 +6160,8 @@ def classify_circuit(code: str, tag: str = "") -> str:
         return "tikz-latex"
     if re.search(r"\\begin\{(?:circuitikz|tikzpicture)\}|^\s*\\(?:draw|path|node|coordinate|brace)\b", s, re.M):
         return "circuitikz"
+    if re.search(r"^\s*(?:equipment|instrument)\s+[A-Za-z]", s, re.I | re.M):
+        return "pid"
     if re.search(r"^\s*(?:box|sum)\s+[A-Za-z_]", s, re.I | re.M):
         return "blockdiag"
     if re.search(r"^\s*block\s+[A-Za-z0-9_-]+.*:", s, re.I | re.M):
@@ -6087,6 +6215,24 @@ def render_circuit(
                 render_schematic(sch, dpi), kind, sch.notes.copy(),
                 {"comps": len(sch.comps), "blocks": len(sch.blocks), "wires": len(sch.wires)},
             )
+        if kind == "pid":
+            from circuit_pid import parse_pid
+
+            sch = parse_pid(code)
+            return RenderResult(render_schematic(sch, dpi), kind, sch.notes.copy())
+        if kind == "pcb":
+            from circuit_pcb import pcb_svg
+
+            result = CircuitEngine.route_pcb(code)
+            warnings = [f"نت «{net}» به پد «{pad}» نرسید" for net, pad in result.unrouted]
+            return RenderResult(svg_to_png(pcb_svg(result), dpi), kind, warnings, {"board": result})
+        if kind in {"logic-sim", "ladder-sim"}:
+            from circuit_waveforms import waveform_svg
+
+            result = CircuitEngine.simulate_logic(code) if kind == "logic-sim" else CircuitEngine.simulate_ladder(code)
+            unit = "ns" if kind == "logic-sim" else "ms"
+            svg = waveform_svg(result.waveforms(), result.title, unit, digital=True)
+            return RenderResult(svg_to_png(svg, dpi), kind, meta={"simulation": result})
         if kind == "spice-sim":
             from circuit_waveforms import Waveform, waveform_svg
 
@@ -6230,6 +6376,24 @@ class CircuitEngine:
     @staticmethod
     def render_circuitikz(latex_code: str, dpi: int = 150) -> bytes:
         return render_schematic(parse_circuitikz(latex_code), dpi=dpi)
+
+    @staticmethod
+    def route_pcb(code: str):
+        from circuit_pcb import route_pcb
+
+        return route_pcb(code)
+
+    @staticmethod
+    def simulate_logic(dsl: str):
+        from circuit_logic import simulate_logic
+
+        return simulate_logic(dsl)
+
+    @staticmethod
+    def simulate_ladder(dsl: str):
+        from circuit_ladder import simulate_ladder
+
+        return simulate_ladder(dsl)
 
     @staticmethod
     def render_logic(dsl: str, dpi: int = 150) -> bytes:
